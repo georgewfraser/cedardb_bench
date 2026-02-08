@@ -3,14 +3,18 @@ set -euo pipefail
 
 # End-to-end benchmark:
 # 1) Generate TPCH data with DuckDB tpch extension at scale factor SF.
-# 2) Export CSV once.
-# 3) Load the same CSV files into DuckDB and CedarDB.
+# 2) Export Parquet once.
+# 3) Load the same Parquet files into DuckDB and CedarDB.
 # 4) Run TPCH queries Q1..Q22 on both.
 # 5) Print per-query runtime table and geomean.
 
-SCALE_FACTOR="${SCALE_FACTOR:-10}"
+cpu_count() {
+  getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1
+}
+
+SCALE_FACTOR="${SCALE_FACTOR:-0.1}"
 WORK_ROOT="${WORK_ROOT:-$PWD/tpch_sf${SCALE_FACTOR}}"
-THREADS="${THREADS:-$(nproc 2>/dev/null || echo 4)}"
+THREADS="${THREADS:-$(cpu_count)}"
 
 TABLES=(region nation part supplier partsupp customer orders lineitem)
 QUERY_START=1
@@ -18,7 +22,7 @@ QUERY_END=22
 
 GEN_DB="${WORK_ROOT}/tpch_generate.duckdb"
 DUCK_DB="${WORK_ROOT}/duckdb_tpch_sf${SCALE_FACTOR}.duckdb"
-DATA_DIR="${WORK_ROOT}/data_csv"
+DATA_DIR="${WORK_ROOT}/data_parquet"
 QUERY_DIR="${WORK_ROOT}/queries"
 RESULT_DIR="${WORK_ROOT}/results"
 CEDAR_DIR="${WORK_ROOT}/cedardb_data"
@@ -46,131 +50,60 @@ require_cmd pg_isready
 require_cmd awk
 require_cmd sort
 
-write_schema_sql() {
-  cat > "${SCHEMA_SQL}" <<'SQL'
-DROP TABLE IF EXISTS lineitem;
-DROP TABLE IF EXISTS orders;
-DROP TABLE IF EXISTS customer;
-DROP TABLE IF EXISTS partsupp;
-DROP TABLE IF EXISTS supplier;
-DROP TABLE IF EXISTS part;
-DROP TABLE IF EXISTS nation;
-DROP TABLE IF EXISTS region;
+write_schema_sql_from_duckdb() {
+  : > "${SCHEMA_SQL}"
+  for t in lineitem orders customer partsupp supplier part nation region; do
+    printf "DROP TABLE IF EXISTS %s;\n" "${t}" >> "${SCHEMA_SQL}"
+  done
+  printf "\n" >> "${SCHEMA_SQL}"
 
-CREATE TABLE region (
-  r_regionkey INTEGER,
-  r_name VARCHAR,
-  r_comment VARCHAR
-);
-
-CREATE TABLE nation (
-  n_nationkey INTEGER,
-  n_name VARCHAR,
-  n_regionkey INTEGER,
-  n_comment VARCHAR
-);
-
-CREATE TABLE part (
-  p_partkey INTEGER,
-  p_name VARCHAR,
-  p_mfgr VARCHAR,
-  p_brand VARCHAR,
-  p_type VARCHAR,
-  p_size INTEGER,
-  p_container VARCHAR,
-  p_retailprice DECIMAL(15,2),
-  p_comment VARCHAR
-);
-
-CREATE TABLE supplier (
-  s_suppkey INTEGER,
-  s_name VARCHAR,
-  s_address VARCHAR,
-  s_nationkey INTEGER,
-  s_phone VARCHAR,
-  s_acctbal DECIMAL(15,2),
-  s_comment VARCHAR
-);
-
-CREATE TABLE partsupp (
-  ps_partkey INTEGER,
-  ps_suppkey INTEGER,
-  ps_availqty INTEGER,
-  ps_supplycost DECIMAL(15,2),
-  ps_comment VARCHAR
-);
-
-CREATE TABLE customer (
-  c_custkey INTEGER,
-  c_name VARCHAR,
-  c_address VARCHAR,
-  c_nationkey INTEGER,
-  c_phone VARCHAR,
-  c_acctbal DECIMAL(15,2),
-  c_mktsegment VARCHAR,
-  c_comment VARCHAR
-);
-
-CREATE TABLE orders (
-  o_orderkey INTEGER,
-  o_custkey INTEGER,
-  o_orderstatus VARCHAR,
-  o_totalprice DECIMAL(15,2),
-  o_orderdate DATE,
-  o_orderpriority VARCHAR,
-  o_clerk VARCHAR,
-  o_shippriority INTEGER,
-  o_comment VARCHAR
-);
-
-CREATE TABLE lineitem (
-  l_orderkey INTEGER,
-  l_partkey INTEGER,
-  l_suppkey INTEGER,
-  l_linenumber INTEGER,
-  l_quantity DECIMAL(15,2),
-  l_extendedprice DECIMAL(15,2),
-  l_discount DECIMAL(15,2),
-  l_tax DECIMAL(15,2),
-  l_returnflag VARCHAR,
-  l_linestatus VARCHAR,
-  l_shipdate DATE,
-  l_commitdate DATE,
-  l_receiptdate DATE,
-  l_shipinstruct VARCHAR,
-  l_shipmode VARCHAR,
-  l_comment VARCHAR
-);
-SQL
-}
-
-write_load_sqls() {
-  : > "${LOAD_DUCK_SQL}"
-  : > "${LOAD_CEDAR_SQL}"
   for t in "${TABLES[@]}"; do
-    printf "COPY %s FROM '%s/%s.csv' (FORMAT CSV, HEADER TRUE);\n" "${t}" "${DATA_DIR}" "${t}" >> "${LOAD_DUCK_SQL}"
-    printf "\\copy %s FROM '%s/%s.csv' WITH (FORMAT csv, HEADER true)\n" "${t}" "${DATA_DIR}" "${t}" >> "${LOAD_CEDAR_SQL}"
+    printf "CREATE TABLE %s (\n" "${t}" >> "${SCHEMA_SQL}"
+    duckdb "${GEN_DB}" -batch -noheader -list -init /dev/null -c \
+      "PRAGMA threads=${THREADS}; SELECT '  ' || column_name || ' ' || data_type FROM duckdb_columns() WHERE schema_name='main' AND table_name='${t}' AND internal=false ORDER BY column_index;" \
+      | awk 'NR > 1 { print prev "," } { prev = $0 } END { if (NR > 0) print prev }' >> "${SCHEMA_SQL}"
+    printf "\n);\n\n" >> "${SCHEMA_SQL}"
   done
 }
 
+write_load_sqls() {
+  {
+    echo "PRAGMA threads=${THREADS};"
+    for t in "${TABLES[@]}"; do
+      printf "COPY %s FROM '%s/%s.parquet' (FORMAT PARQUET);\n" "${t}" "${DATA_DIR}" "${t}"
+    done
+  } > "${LOAD_DUCK_SQL}"
+
+  {
+    for t in "${TABLES[@]}"; do
+      printf "COPY %s FROM '%s/%s.parquet' WITH (FORMAT parquet);\n" "${t}" "${DATA_DIR}" "${t}"
+    done
+  } > "${LOAD_CEDAR_SQL}"
+}
+
 generate_tpch_data() {
-  echo "Generating TPCH SF=${SCALE_FACTOR} with DuckDB and exporting CSV..."
+  echo "Generating TPCH SF=${SCALE_FACTOR} with DuckDB..."
   local gen_sql="${WORK_ROOT}/generate_tpch.sql"
   cat > "${gen_sql}" <<SQL
 INSTALL tpch;
 LOAD tpch;
 PRAGMA threads=${THREADS};
 CALL dbgen(sf=${SCALE_FACTOR});
-COPY region TO '${DATA_DIR}/region.csv' (FORMAT CSV, HEADER TRUE);
-COPY nation TO '${DATA_DIR}/nation.csv' (FORMAT CSV, HEADER TRUE);
-COPY part TO '${DATA_DIR}/part.csv' (FORMAT CSV, HEADER TRUE);
-COPY supplier TO '${DATA_DIR}/supplier.csv' (FORMAT CSV, HEADER TRUE);
-COPY partsupp TO '${DATA_DIR}/partsupp.csv' (FORMAT CSV, HEADER TRUE);
-COPY customer TO '${DATA_DIR}/customer.csv' (FORMAT CSV, HEADER TRUE);
-COPY orders TO '${DATA_DIR}/orders.csv' (FORMAT CSV, HEADER TRUE);
-COPY lineitem TO '${DATA_DIR}/lineitem.csv' (FORMAT CSV, HEADER TRUE);
 SQL
   duckdb "${GEN_DB}" < "${gen_sql}" >/dev/null
+
+  echo "Deriving canonical schema from DuckDB catalog..."
+  write_schema_sql_from_duckdb
+
+  echo "Exporting Parquet data..."
+  local export_sql="${WORK_ROOT}/export_parquet.sql"
+  {
+    echo "PRAGMA threads=${THREADS};"
+    for t in "${TABLES[@]}"; do
+      printf "COPY %s TO '%s/%s.parquet' (FORMAT PARQUET);\n" "${t}" "${DATA_DIR}" "${t}"
+    done
+  } > "${export_sql}"
+  duckdb "${GEN_DB}" < "${export_sql}" >/dev/null
 }
 
 extract_tpch_queries() {
@@ -209,14 +142,14 @@ stop_cedardb() {
 }
 
 load_duckdb() {
-  echo "Loading DuckDB from shared CSV exports..."
+  echo "Loading DuckDB from shared Parquet exports..."
   rm -f "${DUCK_DB}"
   duckdb "${DUCK_DB}" < "${SCHEMA_SQL}" >/dev/null
   duckdb "${DUCK_DB}" < "${LOAD_DUCK_SQL}" >/dev/null
 }
 
 load_cedardb() {
-  echo "Loading CedarDB from shared CSV exports..."
+  echo "Loading CedarDB from shared Parquet exports..."
   PGHOST="${CEDAR_SOCKET_DIR}" PGHOSTADDR= psql -p "${CEDAR_PORT}" -U postgres -d postgres -v ON_ERROR_STOP=1 -f "${SCHEMA_SQL}" >/dev/null
   PGHOST="${CEDAR_SOCKET_DIR}" PGHOSTADDR= psql -p "${CEDAR_PORT}" -U postgres -d postgres -v ON_ERROR_STOP=1 -f "${LOAD_CEDAR_SQL}" >/dev/null
 }
@@ -228,7 +161,7 @@ benchmark_duckdb() {
     local qfile start_ns end_ns elapsed_ms
     qfile="$(printf '%s/q%02d.sql' "${QUERY_DIR}" "${q}")"
     start_ns="$(date +%s%N)"
-    duckdb "${DUCK_DB}" -init /dev/null -batch < "${qfile}" >/dev/null
+    duckdb "${DUCK_DB}" -init /dev/null -batch < <(printf "PRAGMA threads=%s;\n" "${THREADS}"; cat "${qfile}") >/dev/null
     end_ns="$(date +%s%N)"
     elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
     printf "%d\t%d\n" "${q}" "${elapsed_ms}" >> "${RESULT_DIR}/duckdb.tsv"
@@ -290,9 +223,10 @@ print_summary_table() {
   cat "${summary}"
   echo
   echo "Artifacts:"
-  echo "  Data CSV: ${DATA_DIR}"
-  echo "  Queries:  ${QUERY_DIR}"
-  echo "  Results:  ${RESULT_DIR}"
+  echo "  Threads:      ${THREADS}"
+  echo "  Data Parquet: ${DATA_DIR}"
+  echo "  Queries:      ${QUERY_DIR}"
+  echo "  Results:      ${RESULT_DIR}"
 }
 
 cleanup() {
@@ -301,10 +235,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-write_schema_sql
-write_load_sqls
+echo "Using ${THREADS} threads (all visible CPUs)."
+echo "CedarDB uses its default internal parallel execution."
+
 generate_tpch_data
 extract_tpch_queries
+write_load_sqls
 load_duckdb
 start_cedardb
 load_cedardb
