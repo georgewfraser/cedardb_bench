@@ -1,69 +1,40 @@
-# TPC-H SF10 Benchmark Report (DuckDB vs CedarDB)
-
-## Objective
-Run an apples-to-apples TPC-H benchmark at **SF=10 (~10GB class dataset)** using a shared data pipeline:
-- Generate TPCH data once.
-- Export once to disk in **Parquet**.
-- Load both databases from the same Parquet files.
-- Run TPC-H Q1..Q22 on both.
-- Report per-query runtime and geomean.
-
-## Environment
-- Host: macOS (Apple Silicon)
-- Container runtime: Colima + containerd
-- Colima VM config for this run: **8 vCPUs**, 12 GB RAM, 50 GB disk
-- Benchmark container image: `cedardb-duckdb:local`
-- Benchmark driver script: `/Users/george/Documents/cedardb_bench/tpch_duckdb_cedardb_benchmark.sh`
+# TPC-H SF0.1 Benchmark Report (DuckDB vs CedarDB)
 
 ## What Was Done
-1. Configured container runtime to 8 CPUs (`colima start --runtime containerd --cpu 8 --memory 12 --disk 50`).
-2. Ran benchmark with `SCALE_FACTOR=10` in container.
-3. Script behavior:
-   - Uses all visible CPUs for DuckDB (`PRAGMA threads=<cpu_count>`), including generation, export, import, and query execution.
-   - Uses CedarDB default internal parallel execution.
-   - Generates TPCH data using DuckDB `tpch` extension (`CALL dbgen(sf=10)`).
-   - Derives canonical schema from DuckDB catalog to avoid Parquet type mismatch.
-   - Exports tables to Parquet: `region, nation, part, supplier, partsupp, customer, orders, lineitem`.
-   - Loads DuckDB and CedarDB from the same Parquet files.
-   - Extracts official TPCH query text (Q1..Q22) from DuckDB tpch extension.
-   - Executes each query and records wall-clock runtime in ms.
-   - Computes geometric mean over all 22 query runtimes.
+1. Generated TPCH SF=0.1 in DuckDB.
+2. Exported shared Parquet data under /tmp inside the container.
+3. Loaded DuckDB and CedarDB from that same Parquet set.
+4. Ran Q1..Q22 with one persistent DuckDB connection and one persistent CedarDB connection.
 
 ## Results
 | Query | DuckDB (ms) | CedarDB (ms) | CedarDB / DuckDB |
 |---:|---:|---:|---:|
-| Q1 | 3526 | 663 | 0.188 |
-| Q2 | 446 | 217 | 0.487 |
-| Q3 | 3792 | 380 | 0.100 |
-| Q4 | 2670 | 285 | 0.107 |
-| Q5 | 4403 | 261 | 0.059 |
-| Q6 | 3351 | 75 | 0.022 |
-| Q7 | 4565 | 190 | 0.042 |
-| Q8 | 5038 | 307 | 0.061 |
-| Q9 | 6063 | 486 | 0.080 |
-| Q10 | 4482 | 263 | 0.059 |
-| Q11 | 478 | 88 | 0.184 |
-| Q12 | 3626 | 208 | 0.057 |
-| Q13 | 2055 | 747 | 0.364 |
-| Q14 | 4022 | 174 | 0.043 |
-| Q15 | 3595 | 115 | 0.032 |
-| Q16 | 385 | 260 | 0.675 |
-| Q17 | 3731 | 123 | 0.033 |
-| Q18 | 2658 | 329 | 0.124 |
-| Q19 | 5090 | 262 | 0.051 |
-| Q20 | 4263 | 117 | 0.027 |
-| Q21 | 4213 | 377 | 0.089 |
-| Q22 | 692 | 103 | 0.149 |
-| Geomean | 2636.210 | 228.408 | 0.087 |
+| Q1 | 7 | 25 | 3.571 |
+| Q2 | 6 | 13 | 2.167 |
+| Q3 | 6 | 7 | 1.167 |
+| Q4 | 5 | 4 | 0.800 |
+| Q5 | 5 | 5 | 1.000 |
+| Q6 | 1 | 1 | 1.000 |
+| Q7 | 8 | 4 | 0.500 |
+| Q8 | 6 | 3 | 0.500 |
+| Q9 | 10 | 9 | 0.900 |
+| Q10 | 10 | 5 | 0.500 |
+| Q11 | 7 | 7 | 1.000 |
+| Q12 | 4 | 2 | 0.500 |
+| Q13 | 17 | 11 | 0.647 |
+| Q14 | 3 | 1 | 0.333 |
+| Q15 | 3 | 4 | 1.333 |
+| Q16 | 7 | 9 | 1.286 |
+| Q17 | 4 | 2 | 0.500 |
+| Q18 | 8 | 10 | 1.250 |
+| Q19 | 4 | 3 | 0.750 |
+| Q20 | 5 | 2 | 0.400 |
+| Q21 | 14 | 8 | 0.571 |
+| Q22 | 4 | 3 | 0.750 |
+| Geomean | 5.630 | 4.606 | 0.818 |
 
 ## Artifacts
-- Data files: `/Users/george/Documents/cedardb_bench/tpch_sf10/data_parquet`
-- Query files: `/Users/george/Documents/cedardb_bench/tpch_sf10/queries`
-- Raw timings:
-  - `/Users/george/Documents/cedardb_bench/tpch_sf10/results/duckdb.tsv`
-  - `/Users/george/Documents/cedardb_bench/tpch_sf10/results/cedardb.tsv`
-- Summary table source: `/Users/george/Documents/cedardb_bench/tpch_sf10/results/summary.md`
-
-## Notes
-- This report captures one benchmark run under the above environment/configuration.
-- For strict reproducibility across runs, keep runtime CPU/memory settings, image version, and script unchanged.
+- DuckDB timings: `/tmp/tpch_py_sf0.1/results/duckdb.tsv`
+- CedarDB timings: `/tmp/tpch_py_sf0.1/results/cedardb.tsv`
+- Query files: `/tmp/tpch_py_sf0.1/queries`
+- Parquet data: `/tmp/tpch_py_sf0.1/data_parquet`

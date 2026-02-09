@@ -1,1 +1,5 @@
 tpch_sf*/
+snowset/
+redset/
+results/
+snowset-main.parquet.tar.gz.full

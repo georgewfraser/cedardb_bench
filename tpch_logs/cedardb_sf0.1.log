@@ -1,0 +1,11 @@
+2026-02-09 16:53:54.529677358 UTC	INFO:    could not set rlimit 7, clamping to 1024
+2026-02-09 16:53:54.529856275 UTC	INFO:    Using 5376 MB buffers, 5376 MB work memory
+2026-02-09 16:53:54.530743400 UTC	NOTICE:  creating database in '/tmp/tpch_py_sf0.1/cedardb_data/database'
+2026-02-09 16:53:54.541407358 UTC	WARNING: io_uring_register_buffers: Cannot allocate memory
+2026-02-09 16:53:54.541420358 UTC	WARNING: Unable to map the log writeback buffer into the kernel, performance may degrade. Try increasing the memlock limit to at least 525312 KiB.
+2026-02-09 16:53:54.544606483 UTC	WARNING: io_uring_register_buffers: Cannot allocate memory
+2026-02-09 16:53:54.544614692 UTC	WARNING: Unable to map the buffer manager writeback buffer into the kernel, performance may degrade. Try increasing the memlock limit to at least 525312 KiB.
+2026-02-09 16:53:54.556590192 UTC	WARNING: Could not determine storage write cache behavior. Write durability might be delayed. See: https://cedardb.com/docs/references/writecache
+2026-02-09 16:53:54.558526150 UTC	INFO:    You're running CEDARDB COMMUNITY EDITION - using 0 GB out of 64 GB. Our General Terms and Conditions apply to the use of the CedarDB Community Edition. Run "cedardb --license" for more information.
+2026-02-09 16:53:54.559872317 UTC	LOG:     Listening on :55432
+2026-02-09 16:53:56.018819484 UTC	LOG:     Checkpointer: Removing log segment file "0", as it is outside of the active segment range (1,0)
