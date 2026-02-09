@@ -11,12 +11,12 @@ from pathlib import Path
 import duckdb
 import psycopg
 
-SCALE_FACTOR = 0.1
+SCALE_FACTOR = 10
 THREADS = os.cpu_count() or 1
 QUERY_START = 1
 QUERY_END = 22
 
-WORK_ROOT = Path('/tmp/tpch_py_sf0.1')
+WORK_ROOT = Path('/tmp/tpch_py_sf10')
 DATA_DIR = WORK_ROOT / 'data_parquet'
 QUERY_DIR = WORK_ROOT / 'queries'
 RESULT_DIR = WORK_ROOT / 'results'
@@ -28,7 +28,8 @@ CEDAR_LOG = WORK_ROOT / 'cedardb.log'
 CEDAR_PORT = 55432
 
 HOST_REPORT = Path('/out/report/REPORT.md')
-HOST_CEDAR_LOG = Path('/out/logs/cedardb_sf0.1.log')
+HOST_CEDAR_LOG = Path('/out/logs/cedardb.log')
+HOST_DUCK_LOG = Path('/out/logs/duckdb.log')
 
 TABLES = [
     'region',
@@ -60,9 +61,11 @@ if DUCK_DB.exists():
 if CEDAR_LOG.exists():
     CEDAR_LOG.unlink()
 
-print('Generating TPCH data with DuckDB at SF=0.1...')
+print('Generating TPCH data with DuckDB at SF=10...')
 gen = duckdb.connect(str(GEN_DB))
 gen.execute(f'PRAGMA threads={THREADS}')
+gen.execute("SET enable_logging=true")
+gen.execute("SET logging_storage='memory'")
 gen.execute('INSTALL tpch')
 gen.execute('LOAD tpch')
 gen.execute(f'CALL dbgen(sf={SCALE_FACTOR})')
@@ -98,6 +101,8 @@ gen.close()
 print('Loading DuckDB from Parquet with one persistent connection...')
 duck = duckdb.connect(str(DUCK_DB))
 duck.execute(f'PRAGMA threads={THREADS}')
+duck.execute("SET enable_logging=true")
+duck.execute("SET logging_storage='memory'")
 for t in TABLES:
     duck.execute(f'DROP TABLE IF EXISTS {qident(t)}')
     cols = ', '.join([f"{qident(c)} {d}" for c, d in schema[t]])
@@ -171,10 +176,10 @@ for q in range(QUERY_START, QUERY_END + 1):
 )
 
 lines = [
-    '# TPC-H SF0.1 Benchmark Report (DuckDB vs CedarDB)',
+    '# TPC-H SF10 Benchmark Report (DuckDB vs CedarDB)',
     '',
     '## What Was Done',
-    '1. Generated TPCH SF=0.1 in DuckDB.',
+    '1. Generated TPCH SF=10 in DuckDB.',
     '2. Exported shared Parquet data under /tmp inside the container.',
     '3. Loaded DuckDB and CedarDB from that same Parquet set.',
     '4. Ran Q1..Q22 with one persistent DuckDB connection and one persistent CedarDB connection.',
@@ -195,12 +200,24 @@ lines.append(f'| Geomean | {duck_geo:.3f} | {cedar_geo:.3f} | {cedar_geo / duck_
 lines += [
     '',
     '## Artifacts',
-    '- DuckDB timings: `/tmp/tpch_py_sf0.1/results/duckdb.tsv`',
-    '- CedarDB timings: `/tmp/tpch_py_sf0.1/results/cedardb.tsv`',
-    '- Query files: `/tmp/tpch_py_sf0.1/queries`',
-    '- Parquet data: `/tmp/tpch_py_sf0.1/data_parquet`',
+    '- DuckDB timings: `/tmp/tpch_py_sf10/results/duckdb.tsv`',
+    '- CedarDB timings: `/tmp/tpch_py_sf10/results/cedardb.tsv`',
+    '- Query files: `/tmp/tpch_py_sf10/queries`',
+    '- Parquet data: `/tmp/tpch_py_sf10/data_parquet`',
 ]
 
+HOST_DUCK_LOG.parent.mkdir(parents=True, exist_ok=True)
+duck_log_rows = duck.execute(
+    """
+    SELECT timestamp, type, log_level, message
+    FROM duckdb_logs()
+    ORDER BY timestamp
+    """
+).fetchall()
+HOST_DUCK_LOG.write_text(
+    ''.join([f"{ts}\t{typ}\t{lvl}\t{msg}\n" for ts, typ, lvl, msg in duck_log_rows]),
+    encoding='utf-8',
+)
 HOST_REPORT.parent.mkdir(parents=True, exist_ok=True)
 HOST_REPORT.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
@@ -214,3 +231,4 @@ HOST_CEDAR_LOG.parent.mkdir(parents=True, exist_ok=True)
 shutil.copy(CEDAR_LOG, HOST_CEDAR_LOG)
 print(f'\nReport: {HOST_REPORT}')
 print(f'CedarDB log: {HOST_CEDAR_LOG}')
+print(f'DuckDB log: {HOST_DUCK_LOG}')
