@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
+import argparse
 import math
-import os
 import shutil
 import subprocess
 import time
@@ -24,14 +24,11 @@ TABLES = [
     "lineitem",
 ]
 
-SCALE_FACTOR = 10
+DEFAULT_SCALE_FACTOR = 0.01
 QUERY_START = 1
 QUERY_END = 22
-SNOWFLAKE_CONNECTION = "fivetran"
-SNOWFLAKE_BATCH_SIZE = 1000
 
 RUNTIME = ["colima", "nerdctl", "--"]
-CEDAR_IMAGE = "docker.io/cedardb/cedardb:latest"
 CEDAR_CONTAINER = "cedardb-tpch"
 CEDAR_PORT = 55432
 CEDAR_PASSWORD = "cedar"
@@ -42,8 +39,6 @@ LOG_DIR = ROOT / "tpch_logs"
 ARTIFACT_ROOT = ROOT / "tpch_artifacts"
 DATA_DIR = ARTIFACT_ROOT / "data_parquet"
 RESULT_DIR = ARTIFACT_ROOT / "results"
-GEN_DB = ARTIFACT_ROOT / "tpch_generate.duckdb"
-DUCK_DB = ARTIFACT_ROOT / "duckdb_tpch.duckdb"
 DUCK_LOG = LOG_DIR / "duckdb.log"
 CEDAR_LOG = LOG_DIR / "cedardb.log"
 REPORT = ROOT / "REPORT.md"
@@ -118,7 +113,20 @@ def write_tsv(path: Path, times: dict[int, int]) -> None:
     )
 
 
+def display_path(path: Path) -> str:
+    return str(path.relative_to(ROOT))
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scale-factor", type=float, default=DEFAULT_SCALE_FACTOR)
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
+    scale_factor = args.scale_factor
+
     print("Preparing directories...")
     if ARTIFACT_ROOT.exists():
         shutil.rmtree(ARTIFACT_ROOT)
@@ -132,12 +140,11 @@ def main() -> None:
         for q in range(QUERY_START, QUERY_END + 1)
     }
 
-    print(f"Generating TPCH data with DuckDB at SF={SCALE_FACTOR}...")
-    gen = duckdb.connect(str(GEN_DB))
-    gen.execute(f"PRAGMA threads={max(1, (os.cpu_count() or 1))}")
+    print(f"Generating TPCH data with DuckDB at SF={scale_factor}...")
+    gen = duckdb.connect(str(ARTIFACT_ROOT / "tpch_generate.duckdb"))
     gen.execute("INSTALL tpch")
     gen.execute("LOAD tpch")
-    gen.execute(f"CALL dbgen(sf={SCALE_FACTOR})")
+    gen.execute(f"CALL dbgen(sf={scale_factor})")
 
     schema: dict[str, list[tuple[str, str]]] = {}
     for table in TABLES:
@@ -151,22 +158,33 @@ def main() -> None:
             [table],
         ).fetchall()
 
-    print(f"Exporting Parquet files to {DATA_DIR}...")
+    print(f"Exporting Parquet files to {display_path(DATA_DIR)}...")
     for table in TABLES:
-        gen.execute(f"COPY {qident(table)} TO {qlit(str(DATA_DIR / (table + '.parquet')))} (FORMAT PARQUET)")
+        gen.execute(
+            f"COPY {qident(table)} TO {qlit(str(DATA_DIR / (table + '.parquet')))} (FORMAT PARQUET)"
+        )
 
     print("Loading DuckDB...")
-    duck = duckdb.connect(str(DUCK_DB))
+    duck = duckdb.connect(str(ARTIFACT_ROOT / "duckdb_tpch.duckdb"))
+    duck.execute("PRAGMA threads=8")
     duck.execute("SET enable_logging=true")
     duck.execute("SET logging_storage='memory'")
     for table in TABLES:
         cols = ", ".join(f"{qident(c)} {t}" for c, t in schema[table])
         duck.execute(f"DROP TABLE IF EXISTS {qident(table)}")
         duck.execute(f"CREATE TABLE {qident(table)} ({cols})")
-        duck.execute(f"COPY {qident(table)} FROM {qlit(str(DATA_DIR / (table + '.parquet')))} (FORMAT PARQUET)")
+        duck.execute(
+            f"COPY {qident(table)} FROM {qlit(str(DATA_DIR / (table + '.parquet')))} (FORMAT PARQUET)"
+        )
 
     print("Starting CedarDB container...")
-    subprocess.run(RUNTIME + ["rm", "-f", CEDAR_CONTAINER], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    subprocess.run(
+        RUNTIME + ["rm", "-f", CEDAR_CONTAINER],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     subprocess.run(
         RUNTIME
         + [
@@ -180,7 +198,7 @@ def main() -> None:
             f"{ARTIFACT_ROOT}:/bench",
             "-e",
             f"CEDAR_PASSWORD={CEDAR_PASSWORD}",
-            CEDAR_IMAGE,
+            "docker.io/cedardb/cedardb:latest",
         ],
         check=True,
     )
@@ -206,27 +224,44 @@ def main() -> None:
             cols = ", ".join(f"{qident(c)} {t}" for c, t in schema[table])
             cur.execute(f"DROP TABLE IF EXISTS {qident(table)}")
             cur.execute(f"CREATE TABLE {qident(table)} ({cols})")
-            cur.execute(f"COPY {qident(table)} FROM {qlit('/bench/data_parquet/' + table + '.parquet')} WITH (FORMAT parquet)")
+            cur.execute(
+                f"COPY {qident(table)} FROM {qlit('/bench/data_parquet/' + table + '.parquet')} WITH (FORMAT parquet)"
+            )
 
     print("Connecting to Snowflake...")
     snow_cfg = tomllib.loads(
-        (Path.home() / "Library" / "Application Support" / "snowflake" / "config.toml").read_text(encoding="utf-8")
-    )["connections"][SNOWFLAKE_CONNECTION]
+        (
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "snowflake"
+            / "config.toml"
+        ).read_text(encoding="utf-8")
+    )["connections"]["fivetran"]
     snow = snowflake.connector.connect(**snow_cfg)
     snow.autocommit(False)
     snow_cur = snow.cursor()
 
     print("Loading Snowflake...")
+    snow_cur.execute("CREATE OR REPLACE TEMPORARY STAGE tpch_parquet_stage")
     for table in TABLES:
         cols = ", ".join(f"{c} {map_type_to_snowflake(t)}" for c, t in schema[table])
         snow_cur.execute(f"CREATE OR REPLACE TEMPORARY TABLE {table} ({cols})")
-        source = gen.execute(f"SELECT * FROM {qident(table)}")
-        insert_sql = f"INSERT INTO {table} VALUES ({', '.join(['%s'] * len(schema[table]))})"
-        while True:
-            batch = source.fetchmany(SNOWFLAKE_BATCH_SIZE)
-            if not batch:
-                break
-            snow_cur.executemany(insert_sql, batch)
+        parquet_file = (DATA_DIR / f"{table}.parquet").resolve().as_posix()
+        stage_path = f"@tpch_parquet_stage/{table}"
+        snow_cur.execute(f"REMOVE {stage_path}")
+        snow_cur.execute(
+            f"PUT {qlit('file://' + parquet_file)} {stage_path} AUTO_COMPRESS=FALSE OVERWRITE=TRUE"
+        )
+        snow_cur.execute(
+            f"""
+            COPY INTO {table}
+            FROM {stage_path}
+            FILE_FORMAT = (TYPE = PARQUET)
+            MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE
+            PURGE = TRUE
+            """
+        )
         snow.commit()
 
     gen.close()
@@ -266,13 +301,13 @@ def main() -> None:
     snow_geo = geomean(snow_times)
 
     lines = [
-        "# TPC-H SF10 Benchmark Report (DuckDB vs CedarDB vs Snowflake)",
+        f"# TPC-H SF{scale_factor} Benchmark Report (DuckDB vs CedarDB vs Snowflake)",
         "",
         "## What Was Done",
-        "1. Generated TPC-H data in host DuckDB at SF=10.",
-        f"2. Wrote Parquet files to `{DATA_DIR}` in the current working directory.",
+        f"1. Generated TPC-H data in host DuckDB at SF={scale_factor}.",
+        f"2. Wrote Parquet files to `{display_path(DATA_DIR)}` in the current working directory.",
         "3. Loaded host DuckDB and containerized CedarDB from the same Parquet files.",
-        "4. Loaded Snowflake via `snowflake-connector-python` using connection `fivetran`.",
+        "4. Loaded Snowflake from the same Parquet files via `PUT` + `COPY INTO` using connection `fivetran`.",
         "5. Ran Q1..Q22 once per engine.",
         "",
         "## Results",
@@ -292,13 +327,13 @@ def main() -> None:
     lines += [
         "",
         "## Artifacts",
-        f"- DuckDB timings: `{DUCK_TSV}`",
-        f"- CedarDB timings: `{CEDAR_TSV}`",
-        f"- Snowflake timings: `{SNOW_TSV}`",
-        f"- Query files: `{QUERIES_DIR}`",
-        f"- Parquet data: `{DATA_DIR}`",
-        f"- CedarDB log: `{CEDAR_LOG}`",
-        f"- DuckDB log: `{DUCK_LOG}`",
+        f"- DuckDB timings: `{display_path(DUCK_TSV)}`",
+        f"- CedarDB timings: `{display_path(CEDAR_TSV)}`",
+        f"- Snowflake timings: `{display_path(SNOW_TSV)}`",
+        f"- Query files: `{display_path(QUERIES_DIR)}`",
+        f"- Parquet data: `{display_path(DATA_DIR)}`",
+        f"- CedarDB log: `{display_path(CEDAR_LOG)}`",
+        f"- DuckDB log: `{display_path(DUCK_LOG)}`",
     ]
     REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -326,11 +361,17 @@ def main() -> None:
         text=True,
     ).stdout
     CEDAR_LOG.write_text(logs, encoding="utf-8")
-    subprocess.run(RUNTIME + ["rm", "-f", CEDAR_CONTAINER], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    subprocess.run(
+        RUNTIME + ["rm", "-f", CEDAR_CONTAINER],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
 
-    print(f"\nReport: {REPORT}")
-    print(f"CedarDB log: {CEDAR_LOG}")
-    print(f"DuckDB log: {DUCK_LOG}")
+    print(f"\nReport: {display_path(REPORT)}")
+    print(f"CedarDB log: {display_path(CEDAR_LOG)}")
+    print(f"DuckDB log: {display_path(DUCK_LOG)}")
 
 
 if __name__ == "__main__":

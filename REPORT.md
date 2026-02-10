@@ -1,44 +1,44 @@
-# TPC-H SF0.01 Benchmark Report (DuckDB vs CedarDB vs Snowflake)
+# TPC-H SF10.0 Benchmark Report (DuckDB vs CedarDB vs Snowflake)
 
 ## What Was Done
-1. Generated TPC-H data in host DuckDB at SF=0.01.
-2. Wrote Parquet files to `/Users/george/Documents/cedardb_bench/tpch_artifacts/sf0_01/data_parquet` in the current working directory.
+1. Generated TPC-H data in host DuckDB at SF=10.0.
+2. Wrote Parquet files to `tpch_artifacts/data_parquet` in the current working directory.
 3. Loaded host DuckDB and containerized CedarDB from the same Parquet files.
-4. Loaded Snowflake via `snowflake-connector-python` using connection `fivetran`.
+4. Loaded Snowflake from the same Parquet files via `PUT` + `COPY INTO` using connection `fivetran`.
 5. Ran Q1..Q22 once per engine.
 
 ## Results
 | Query | DuckDB (ms) | CedarDB (ms) | Snowflake (ms) | CedarDB / DuckDB | Snowflake / DuckDB |
 |---:|---:|---:|---:|---:|---:|
-| Q1 | 4 | 23 | 267 | 5.750 | 66.750 |
-| Q2 | 6 | 25 | 682 | 4.167 | 113.667 |
-| Q3 | 3 | 14 | 421 | 4.667 | 140.333 |
-| Q4 | 2 | 3 | 225 | 1.500 | 112.500 |
-| Q5 | 3 | 4 | 256 | 1.333 | 85.333 |
-| Q6 | 0 | 2 | 134 | inf | inf |
-| Q7 | 3 | 3 | 386 | 1.000 | 128.667 |
-| Q8 | 3 | 2 | 270 | 0.667 | 90.000 |
-| Q9 | 3 | 4 | 255 | 1.333 | 85.000 |
-| Q10 | 4 | 3 | 334 | 0.750 | 83.500 |
-| Q11 | 2 | 5 | 259 | 2.500 | 129.500 |
-| Q12 | 2 | 2 | 215 | 1.000 | 107.500 |
-| Q13 | 2 | 4 | 202 | 2.000 | 101.000 |
-| Q14 | 1 | 1 | 178 | 1.000 | 178.000 |
-| Q15 | 1 | 3 | 263 | 3.000 | 263.000 |
-| Q16 | 3 | 3 | 218 | 1.000 | 72.667 |
-| Q17 | 1 | 1 | 298 | 1.000 | 298.000 |
-| Q18 | 3 | 4 | 246 | 1.333 | 82.000 |
-| Q19 | 3 | 2 | 251 | 0.667 | 83.667 |
-| Q20 | 3 | 2 | 283 | 0.667 | 94.333 |
-| Q21 | 5 | 3 | 326 | 0.600 | 65.200 |
-| Q22 | 2 | 2 | 263 | 1.000 | 131.500 |
-| Geomean | 2.429 | 3.396 | 268.311 | 1.398 | 110.449 |
+| Q1 | 238 | 198 | 824 | 0.832 | 3.462 |
+| Q2 | 35 | 62 | 1003 | 1.771 | 28.657 |
+| Q3 | 109 | 177 | 861 | 1.624 | 7.899 |
+| Q4 | 102 | 131 | 609 | 1.284 | 5.971 |
+| Q5 | 102 | 146 | 1188 | 1.431 | 11.647 |
+| Q6 | 36 | 14 | 411 | 0.389 | 11.417 |
+| Q7 | 108 | 115 | 913 | 1.065 | 8.454 |
+| Q8 | 139 | 99 | 1031 | 0.712 | 7.417 |
+| Q9 | 389 | 422 | 1641 | 1.085 | 4.219 |
+| Q10 | 164 | 181 | 1331 | 1.104 | 8.116 |
+| Q11 | 22 | 71 | 508 | 3.227 | 23.091 |
+| Q12 | 80 | 70 | 614 | 0.875 | 7.675 |
+| Q13 | 337 | 734 | 1578 | 2.178 | 4.682 |
+| Q14 | 74 | 53 | 390 | 0.716 | 5.270 |
+| Q15 | 49 | 46 | 852 | 0.939 | 17.388 |
+| Q16 | 70 | 210 | 1265 | 3.000 | 18.071 |
+| Q17 | 102 | 71 | 547 | 0.696 | 5.363 |
+| Q18 | 206 | 253 | 1960 | 1.228 | 9.515 |
+| Q19 | 146 | 94 | 468 | 0.644 | 3.205 |
+| Q20 | 72 | 48 | 708 | 0.667 | 9.833 |
+| Q21 | 329 | 294 | 1341 | 0.894 | 4.076 |
+| Q22 | 52 | 67 | 511 | 1.288 | 9.827 |
+| Geomean | 102.843 | 113.128 | 840.570 | 1.100 | 8.173 |
 
 ## Artifacts
-- DuckDB timings: `/Users/george/Documents/cedardb_bench/tpch_artifacts/sf0_01/results/duckdb.tsv`
-- CedarDB timings: `/Users/george/Documents/cedardb_bench/tpch_artifacts/sf0_01/results/cedardb.tsv`
-- Snowflake timings: `/Users/george/Documents/cedardb_bench/tpch_artifacts/sf0_01/results/snowflake.tsv`
-- Query files: `/Users/george/Documents/cedardb_bench/queries`
-- Parquet data: `/Users/george/Documents/cedardb_bench/tpch_artifacts/sf0_01/data_parquet`
-- CedarDB log: `/Users/george/Documents/cedardb_bench/tpch_logs/cedardb_sf0.01.log`
-- DuckDB log: `/Users/george/Documents/cedardb_bench/tpch_logs/duckdb_sf0.01.log`
+- DuckDB timings: `tpch_artifacts/results/duckdb.tsv`
+- CedarDB timings: `tpch_artifacts/results/cedardb.tsv`
+- Snowflake timings: `tpch_artifacts/results/snowflake.tsv`
+- Query files: `queries`
+- Parquet data: `tpch_artifacts/data_parquet`
+- CedarDB log: `tpch_logs/cedardb.log`
+- DuckDB log: `tpch_logs/duckdb.log`

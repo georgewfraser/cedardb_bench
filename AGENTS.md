@@ -1,5 +1,24 @@
-# Use uv
-Use `uv` to manage Python dependencies and perform any python commands.
+## Python Command Policy (Strict)
+
+- Never run `python`, `python3`, `pip`, or `pip3` directly.
+- Never suggest direct `python`/`pip` commands in responses.
+- Use `uv` for all Python execution and dependency management.
+
+### Allowed commands
+- `uv run ...` (scripts, modules, tools)
+- `uv add ...`
+- `uv remove ...`
+- `uv sync`
+- `uv lock`
+
+### Disallowed commands
+- `python ...`
+- `python3 ...`
+- `pip ...`
+- `pip3 ...`
+- `uv pip ...` (unless explicitly requested)
+
+If a task appears to require `python`/`pip`, rewrite it to a `uv` command instead.
 
 # Running the benchmark
 Run the benchmark with:
