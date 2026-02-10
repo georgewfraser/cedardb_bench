@@ -1,4 +1,7 @@
-This repo uses `uv` to manage Python dependencies.
+# Use uv
+Use `uv` to manage Python dependencies and perform any python commands.
+
+# Running the benchmark
 Run the benchmark with:
 
 `uv run tpch.py`
@@ -8,6 +11,7 @@ DuckDB runs on the host machine.
 Snowflake runs remotely.
 CedarDB runs in a container started by `tpch.py`.
 
+# Query files
 TPC-H SQL files are checked into the top-level `queries/` directory.
 The same query files are executed on all destinations.
 

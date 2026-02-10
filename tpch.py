@@ -24,7 +24,7 @@ TABLES = [
     "lineitem",
 ]
 
-SCALE_FACTOR = 0.01
+SCALE_FACTOR = 10
 QUERY_START = 1
 QUERY_END = 22
 SNOWFLAKE_CONNECTION = "fivetran"
@@ -39,13 +39,13 @@ CEDAR_PASSWORD = "cedar"
 ROOT = Path(__file__).resolve().parent
 QUERIES_DIR = ROOT / "queries"
 LOG_DIR = ROOT / "tpch_logs"
-ARTIFACT_ROOT = ROOT / "tpch_artifacts" / "sf0_01"
+ARTIFACT_ROOT = ROOT / "tpch_artifacts"
 DATA_DIR = ARTIFACT_ROOT / "data_parquet"
 RESULT_DIR = ARTIFACT_ROOT / "results"
 GEN_DB = ARTIFACT_ROOT / "tpch_generate.duckdb"
 DUCK_DB = ARTIFACT_ROOT / "duckdb_tpch.duckdb"
-DUCK_LOG = LOG_DIR / "duckdb_sf0.01.log"
-CEDAR_LOG = LOG_DIR / "cedardb_sf0.01.log"
+DUCK_LOG = LOG_DIR / "duckdb.log"
+CEDAR_LOG = LOG_DIR / "cedardb.log"
 REPORT = ROOT / "REPORT.md"
 DUCK_TSV = RESULT_DIR / "duckdb.tsv"
 CEDAR_TSV = RESULT_DIR / "cedardb.tsv"
@@ -266,10 +266,10 @@ def main() -> None:
     snow_geo = geomean(snow_times)
 
     lines = [
-        "# TPC-H SF0.01 Benchmark Report (DuckDB vs CedarDB vs Snowflake)",
+        "# TPC-H SF10 Benchmark Report (DuckDB vs CedarDB vs Snowflake)",
         "",
         "## What Was Done",
-        "1. Generated TPC-H data in host DuckDB at SF=0.01.",
+        "1. Generated TPC-H data in host DuckDB at SF=10.",
         f"2. Wrote Parquet files to `{DATA_DIR}` in the current working directory.",
         "3. Loaded host DuckDB and containerized CedarDB from the same Parquet files.",
         "4. Loaded Snowflake via `snowflake-connector-python` using connection `fivetran`.",
