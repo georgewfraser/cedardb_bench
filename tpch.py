@@ -3,44 +3,53 @@
 import math
 import os
 import shutil
-import signal
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 
 import duckdb
 import psycopg
-
-SCALE_FACTOR = 10
-THREADS = os.cpu_count() or 1
-QUERY_START = 1
-QUERY_END = 22
-
-WORK_ROOT = Path('/tmp/tpch_py_sf10')
-DATA_DIR = WORK_ROOT / 'data_parquet'
-QUERY_DIR = WORK_ROOT / 'queries'
-RESULT_DIR = WORK_ROOT / 'results'
-GEN_DB = WORK_ROOT / 'tpch_generate.duckdb'
-DUCK_DB = WORK_ROOT / 'duckdb_tpch.duckdb'
-CEDAR_DIR = WORK_ROOT / 'cedardb_data'
-CEDAR_SOCKET_DIR = Path('/tmp/cedardb_tpch_socket')
-CEDAR_LOG = WORK_ROOT / 'cedardb.log'
-CEDAR_PORT = 55432
-
-HOST_REPORT = Path('/out/report/REPORT.md')
-HOST_CEDAR_LOG = Path('/out/logs/cedardb.log')
-HOST_DUCK_LOG = Path('/out/logs/duckdb.log')
+import snowflake.connector
+from snowflake.connector.errors import ProgrammingError
 
 TABLES = [
-    'region',
-    'nation',
-    'part',
-    'supplier',
-    'partsupp',
-    'customer',
-    'orders',
-    'lineitem',
+    "region",
+    "nation",
+    "part",
+    "supplier",
+    "partsupp",
+    "customer",
+    "orders",
+    "lineitem",
 ]
+
+SCALE_FACTOR = 0.01
+QUERY_START = 1
+QUERY_END = 22
+SNOWFLAKE_CONNECTION = "fivetran"
+SNOWFLAKE_BATCH_SIZE = 1000
+
+RUNTIME = ["colima", "nerdctl", "--"]
+CEDAR_IMAGE = "docker.io/cedardb/cedardb:latest"
+CEDAR_CONTAINER = "cedardb-tpch"
+CEDAR_PORT = 55432
+CEDAR_PASSWORD = "cedar"
+
+ROOT = Path(__file__).resolve().parent
+QUERIES_DIR = ROOT / "queries"
+LOG_DIR = ROOT / "tpch_logs"
+ARTIFACT_ROOT = ROOT / "tpch_artifacts" / "sf0_01"
+DATA_DIR = ARTIFACT_ROOT / "data_parquet"
+RESULT_DIR = ARTIFACT_ROOT / "results"
+GEN_DB = ARTIFACT_ROOT / "tpch_generate.duckdb"
+DUCK_DB = ARTIFACT_ROOT / "duckdb_tpch.duckdb"
+DUCK_LOG = LOG_DIR / "duckdb_sf0.01.log"
+CEDAR_LOG = LOG_DIR / "cedardb_sf0.01.log"
+REPORT = ROOT / "REPORT.md"
+DUCK_TSV = RESULT_DIR / "duckdb.tsv"
+CEDAR_TSV = RESULT_DIR / "cedardb.tsv"
+SNOW_TSV = RESULT_DIR / "snowflake.tsv"
 
 
 def qident(s: str) -> str:
@@ -51,184 +60,278 @@ def qlit(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
-for p in [WORK_ROOT, DATA_DIR, QUERY_DIR, RESULT_DIR, CEDAR_DIR, CEDAR_SOCKET_DIR]:
-    p.mkdir(parents=True, exist_ok=True)
+def map_type_to_snowflake(dtype: str) -> str:
+    t = dtype.upper()
+    if t.startswith("DECIMAL(") or t.startswith("NUMERIC("):
+        return t.replace("DECIMAL", "NUMBER").replace("NUMERIC", "NUMBER")
+    if t in {
+        "BIGINT",
+        "INTEGER",
+        "SMALLINT",
+        "TINYINT",
+        "UBIGINT",
+        "UINTEGER",
+        "USMALLINT",
+        "UTINYINT",
+        "HUGEINT",
+        "UHUGEINT",
+    }:
+        return "NUMBER(38,0)"
+    if t in {"DOUBLE", "FLOAT", "REAL"}:
+        return "DOUBLE"
+    if t in {"VARCHAR", "CHAR", "TEXT"}:
+        return "VARCHAR"
+    if t == "DATE":
+        return "DATE"
+    if t.startswith("TIMESTAMP"):
+        return "TIMESTAMP_NTZ"
+    if t == "BOOLEAN":
+        return "BOOLEAN"
+    return "VARCHAR"
 
-if GEN_DB.exists():
-    GEN_DB.unlink()
-if DUCK_DB.exists():
-    DUCK_DB.unlink()
-if CEDAR_LOG.exists():
-    CEDAR_LOG.unlink()
 
-print('Generating TPCH data with DuckDB at SF=10...')
-gen = duckdb.connect(str(GEN_DB))
-gen.execute(f'PRAGMA threads={THREADS}')
-gen.execute("SET enable_logging=true")
-gen.execute("SET logging_storage='memory'")
-gen.execute('INSTALL tpch')
-gen.execute('LOAD tpch')
-gen.execute(f'CALL dbgen(sf={SCALE_FACTOR})')
+def run_snowflake_sql(conn: snowflake.connector.SnowflakeConnection, sql: str) -> None:
+    last = None
+    for cur in conn.execute_string(sql):
+        last = cur
+    if last is not None:
+        try:
+            last.fetchall()
+        except ProgrammingError:
+            pass
 
-schema = {}
-for t in TABLES:
-    rows = gen.execute(
-        """
-        SELECT column_name, data_type
-        FROM duckdb_columns()
-        WHERE schema_name='main' AND table_name=? AND internal=false
-        ORDER BY column_index
-        """,
-        [t],
-    ).fetchall()
-    schema[t] = rows
 
-print('Exporting Parquet data...')
-for t in TABLES:
-    gen.execute(f"COPY {qident(t)} TO {qlit(str(DATA_DIR / (t + '.parquet')))} (FORMAT PARQUET)")
+def geomean(values: dict[int, int]) -> float:
+    return math.exp(sum(math.log(max(v, 1)) for v in values.values()) / len(values))
 
-queries = {
-    int(q): sql
-    for q, sql in gen.execute(
-        f"SELECT query_nr, query FROM tpch_queries() WHERE query_nr BETWEEN {QUERY_START} AND {QUERY_END} ORDER BY query_nr"
-    ).fetchall()
-}
-for q, sql_text in queries.items():
-    (QUERY_DIR / f'q{q:02d}.sql').write_text(sql_text.strip() + '\n', encoding='utf-8')
 
-gen.close()
+def ratio(a: float, b: float) -> str:
+    if b == 0:
+        return "inf"
+    return f"{a / b:.3f}"
 
-print('Loading DuckDB from Parquet with one persistent connection...')
-duck = duckdb.connect(str(DUCK_DB))
-duck.execute(f'PRAGMA threads={THREADS}')
-duck.execute("SET enable_logging=true")
-duck.execute("SET logging_storage='memory'")
-for t in TABLES:
-    duck.execute(f'DROP TABLE IF EXISTS {qident(t)}')
-    cols = ', '.join([f"{qident(c)} {d}" for c, d in schema[t]])
-    duck.execute(f'CREATE TABLE {qident(t)} ({cols})')
-    duck.execute(f"COPY {qident(t)} FROM {qlit(str(DATA_DIR / (t + '.parquet')))} (FORMAT PARQUET)")
 
-print('Starting CedarDB...')
-logf = CEDAR_LOG.open('w', encoding='utf-8')
-cedar_proc = subprocess.Popen(
-    [
-        'cedardb',
-        '-createdb',
-        '-address=',
-        f'-pgSocketDir={CEDAR_SOCKET_DIR}',
-        f'-port={CEDAR_PORT}',
-        str(CEDAR_DIR / 'database'),
-    ],
-    stdout=logf,
-    stderr=subprocess.STDOUT,
-    text=True,
-)
+def write_tsv(path: Path, times: dict[int, int]) -> None:
+    path.write_text(
+        "".join(f"{q}\t{times[q]}\n" for q in range(QUERY_START, QUERY_END + 1)),
+        encoding="utf-8",
+    )
 
-cedar = None
-while cedar is None:
-    try:
-        cedar = psycopg.connect(
-            host=str(CEDAR_SOCKET_DIR),
-            port=CEDAR_PORT,
-            user='postgres',
-            dbname='postgres',
-            autocommit=True,
-        )
-    except Exception:
-        time.sleep(0.5)
 
-print('Loading CedarDB from Parquet with one persistent connection...')
-with cedar.cursor() as cur:
-    for t in TABLES:
-        cur.execute(f'DROP TABLE IF EXISTS {qident(t)}')
-        cols = ', '.join([f"{qident(c)} {d}" for c, d in schema[t]])
-        cur.execute(f'CREATE TABLE {qident(t)} ({cols})')
-        cur.execute(f"COPY {qident(t)} FROM {qlit(str(DATA_DIR / (t + '.parquet')))} WITH (FORMAT parquet)")
+def main() -> None:
+    print("Preparing directories...")
+    if ARTIFACT_ROOT.exists():
+        shutil.rmtree(ARTIFACT_ROOT)
+    ARTIFACT_ROOT.mkdir(parents=True)
+    DATA_DIR.mkdir(parents=True)
+    RESULT_DIR.mkdir(parents=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-print('Benchmarking DuckDB...')
-duck_times = {}
-for q in range(QUERY_START, QUERY_END + 1):
-    start = time.perf_counter_ns()
-    duck.execute(queries[q]).fetchall()
-    ms = (time.perf_counter_ns() - start) // 1_000_000
-    duck_times[q] = ms
-    print(f'  DuckDB Q{q}: {ms} ms')
+    queries = {
+        q: (QUERIES_DIR / f"q{q:02d}.sql").read_text(encoding="utf-8").strip()
+        for q in range(QUERY_START, QUERY_END + 1)
+    }
 
-print('Benchmarking CedarDB...')
-cedar_times = {}
-for q in range(QUERY_START, QUERY_END + 1):
-    start = time.perf_counter_ns()
+    print(f"Generating TPCH data with DuckDB at SF={SCALE_FACTOR}...")
+    gen = duckdb.connect(str(GEN_DB))
+    gen.execute(f"PRAGMA threads={max(1, (os.cpu_count() or 1))}")
+    gen.execute("INSTALL tpch")
+    gen.execute("LOAD tpch")
+    gen.execute(f"CALL dbgen(sf={SCALE_FACTOR})")
+
+    schema: dict[str, list[tuple[str, str]]] = {}
+    for table in TABLES:
+        schema[table] = gen.execute(
+            """
+            SELECT column_name, data_type
+            FROM duckdb_columns()
+            WHERE schema_name='main' AND table_name=? AND internal=false
+            ORDER BY column_index
+            """,
+            [table],
+        ).fetchall()
+
+    print(f"Exporting Parquet files to {DATA_DIR}...")
+    for table in TABLES:
+        gen.execute(f"COPY {qident(table)} TO {qlit(str(DATA_DIR / (table + '.parquet')))} (FORMAT PARQUET)")
+
+    print("Loading DuckDB...")
+    duck = duckdb.connect(str(DUCK_DB))
+    duck.execute("SET enable_logging=true")
+    duck.execute("SET logging_storage='memory'")
+    for table in TABLES:
+        cols = ", ".join(f"{qident(c)} {t}" for c, t in schema[table])
+        duck.execute(f"DROP TABLE IF EXISTS {qident(table)}")
+        duck.execute(f"CREATE TABLE {qident(table)} ({cols})")
+        duck.execute(f"COPY {qident(table)} FROM {qlit(str(DATA_DIR / (table + '.parquet')))} (FORMAT PARQUET)")
+
+    print("Starting CedarDB container...")
+    subprocess.run(RUNTIME + ["rm", "-f", CEDAR_CONTAINER], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    subprocess.run(
+        RUNTIME
+        + [
+            "run",
+            "-d",
+            "--name",
+            CEDAR_CONTAINER,
+            "-p",
+            f"{CEDAR_PORT}:5432",
+            "-v",
+            f"{ARTIFACT_ROOT}:/bench",
+            "-e",
+            f"CEDAR_PASSWORD={CEDAR_PASSWORD}",
+            CEDAR_IMAGE,
+        ],
+        check=True,
+    )
+
+    cedar = None
+    while cedar is None:
+        try:
+            cedar = psycopg.connect(
+                host="127.0.0.1",
+                port=CEDAR_PORT,
+                user="postgres",
+                password=CEDAR_PASSWORD,
+                dbname="postgres",
+                autocommit=True,
+                sslmode="disable",
+            )
+        except Exception:
+            time.sleep(0.5)
+
+    print("Loading CedarDB...")
     with cedar.cursor() as cur:
-        cur.execute(queries[q])
-        cur.fetchall()
-    ms = (time.perf_counter_ns() - start) // 1_000_000
-    cedar_times[q] = ms
-    print(f'  CedarDB Q{q}: {ms} ms')
+        for table in TABLES:
+            cols = ", ".join(f"{qident(c)} {t}" for c, t in schema[table])
+            cur.execute(f"DROP TABLE IF EXISTS {qident(table)}")
+            cur.execute(f"CREATE TABLE {qident(table)} ({cols})")
+            cur.execute(f"COPY {qident(table)} FROM {qlit('/bench/data_parquet/' + table + '.parquet')} WITH (FORMAT parquet)")
 
-(RESULT_DIR / 'duckdb.tsv').write_text(
-    ''.join([f"{q}\t{duck_times[q]}\n" for q in range(QUERY_START, QUERY_END + 1)]),
-    encoding='utf-8',
-)
-(RESULT_DIR / 'cedardb.tsv').write_text(
-    ''.join([f"{q}\t{cedar_times[q]}\n" for q in range(QUERY_START, QUERY_END + 1)]),
-    encoding='utf-8',
-)
+    print("Connecting to Snowflake...")
+    snow_cfg = tomllib.loads(
+        (Path.home() / "Library" / "Application Support" / "snowflake" / "config.toml").read_text(encoding="utf-8")
+    )["connections"][SNOWFLAKE_CONNECTION]
+    snow = snowflake.connector.connect(**snow_cfg)
+    snow.autocommit(False)
+    snow_cur = snow.cursor()
 
-lines = [
-    '# TPC-H SF10 Benchmark Report (DuckDB vs CedarDB)',
-    '',
-    '## What Was Done',
-    '1. Generated TPCH SF=10 in DuckDB.',
-    '2. Exported shared Parquet data under /tmp inside the container.',
-    '3. Loaded DuckDB and CedarDB from that same Parquet set.',
-    '4. Ran Q1..Q22 with one persistent DuckDB connection and one persistent CedarDB connection.',
-    '',
-    '## Results',
-    '| Query | DuckDB (ms) | CedarDB (ms) | CedarDB / DuckDB |',
-    '|---:|---:|---:|---:|',
-]
+    print("Loading Snowflake...")
+    for table in TABLES:
+        cols = ", ".join(f"{c} {map_type_to_snowflake(t)}" for c, t in schema[table])
+        snow_cur.execute(f"CREATE OR REPLACE TEMPORARY TABLE {table} ({cols})")
+        source = gen.execute(f"SELECT * FROM {qident(table)}")
+        insert_sql = f"INSERT INTO {table} VALUES ({', '.join(['%s'] * len(schema[table]))})"
+        while True:
+            batch = source.fetchmany(SNOWFLAKE_BATCH_SIZE)
+            if not batch:
+                break
+            snow_cur.executemany(insert_sql, batch)
+        snow.commit()
 
-for q in range(QUERY_START, QUERY_END + 1):
-    d = duck_times[q]
-    c = cedar_times[q]
-    lines.append(f'| Q{q} | {d} | {c} | {c / d:.3f} |')
+    gen.close()
 
-duck_geo = math.exp(sum(math.log(v) for v in duck_times.values() if v > 0) / len(duck_times))
-cedar_geo = math.exp(sum(math.log(v) for v in cedar_times.values() if v > 0) / len(cedar_times))
-lines.append(f'| Geomean | {duck_geo:.3f} | {cedar_geo:.3f} | {cedar_geo / duck_geo:.3f} |')
-lines += [
-    '',
-    '## Artifacts',
-    '- DuckDB timings: `/tmp/tpch_py_sf10/results/duckdb.tsv`',
-    '- CedarDB timings: `/tmp/tpch_py_sf10/results/cedardb.tsv`',
-    '- Query files: `/tmp/tpch_py_sf10/queries`',
-    '- Parquet data: `/tmp/tpch_py_sf10/data_parquet`',
-]
+    print("Benchmarking DuckDB...")
+    duck_times: dict[int, int] = {}
+    for q in range(QUERY_START, QUERY_END + 1):
+        start = time.perf_counter_ns()
+        duck.execute(queries[q]).fetchall()
+        duck_times[q] = (time.perf_counter_ns() - start) // 1_000_000
+        print(f"  DuckDB Q{q}: {duck_times[q]} ms")
 
-HOST_DUCK_LOG.parent.mkdir(parents=True, exist_ok=True)
-duck_log_rows = duck.execute(
-    """
-    SELECT timestamp, type, log_level, message
-    FROM duckdb_logs()
-    ORDER BY timestamp
-    """
-).fetchall()
-HOST_DUCK_LOG.write_text(
-    ''.join([f"{ts}\t{typ}\t{lvl}\t{msg}\n" for ts, typ, lvl, msg in duck_log_rows]),
-    encoding='utf-8',
-)
-HOST_REPORT.parent.mkdir(parents=True, exist_ok=True)
-HOST_REPORT.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    print("Benchmarking CedarDB...")
+    cedar_times: dict[int, int] = {}
+    for q in range(QUERY_START, QUERY_END + 1):
+        start = time.perf_counter_ns()
+        with cedar.cursor() as cur:
+            cur.execute(queries[q])
+            cur.fetchall()
+        cedar_times[q] = (time.perf_counter_ns() - start) // 1_000_000
+        print(f"  CedarDB Q{q}: {cedar_times[q]} ms")
 
-duck.close()
-cedar.close()
-cedar_proc.send_signal(signal.SIGINT)
-cedar_proc.wait(timeout=30)
-logf.close()
+    print("Benchmarking Snowflake...")
+    snow_times: dict[int, int] = {}
+    for q in range(QUERY_START, QUERY_END + 1):
+        start = time.perf_counter_ns()
+        run_snowflake_sql(snow, queries[q])
+        snow_times[q] = (time.perf_counter_ns() - start) // 1_000_000
+        print(f"  Snowflake Q{q}: {snow_times[q]} ms")
 
-HOST_CEDAR_LOG.parent.mkdir(parents=True, exist_ok=True)
-shutil.copy(CEDAR_LOG, HOST_CEDAR_LOG)
-print(f'\nReport: {HOST_REPORT}')
-print(f'CedarDB log: {HOST_CEDAR_LOG}')
-print(f'DuckDB log: {HOST_DUCK_LOG}')
+    write_tsv(DUCK_TSV, duck_times)
+    write_tsv(CEDAR_TSV, cedar_times)
+    write_tsv(SNOW_TSV, snow_times)
+
+    duck_geo = geomean(duck_times)
+    cedar_geo = geomean(cedar_times)
+    snow_geo = geomean(snow_times)
+
+    lines = [
+        "# TPC-H SF0.01 Benchmark Report (DuckDB vs CedarDB vs Snowflake)",
+        "",
+        "## What Was Done",
+        "1. Generated TPC-H data in host DuckDB at SF=0.01.",
+        f"2. Wrote Parquet files to `{DATA_DIR}` in the current working directory.",
+        "3. Loaded host DuckDB and containerized CedarDB from the same Parquet files.",
+        "4. Loaded Snowflake via `snowflake-connector-python` using connection `fivetran`.",
+        "5. Ran Q1..Q22 once per engine.",
+        "",
+        "## Results",
+        "| Query | DuckDB (ms) | CedarDB (ms) | Snowflake (ms) | CedarDB / DuckDB | Snowflake / DuckDB |",
+        "|---:|---:|---:|---:|---:|---:|",
+    ]
+
+    for q in range(QUERY_START, QUERY_END + 1):
+        d = duck_times[q]
+        c = cedar_times[q]
+        s = snow_times[q]
+        lines.append(f"| Q{q} | {d} | {c} | {s} | {ratio(c, d)} | {ratio(s, d)} |")
+
+    lines.append(
+        f"| Geomean | {duck_geo:.3f} | {cedar_geo:.3f} | {snow_geo:.3f} | {ratio(cedar_geo, duck_geo)} | {ratio(snow_geo, duck_geo)} |"
+    )
+    lines += [
+        "",
+        "## Artifacts",
+        f"- DuckDB timings: `{DUCK_TSV}`",
+        f"- CedarDB timings: `{CEDAR_TSV}`",
+        f"- Snowflake timings: `{SNOW_TSV}`",
+        f"- Query files: `{QUERIES_DIR}`",
+        f"- Parquet data: `{DATA_DIR}`",
+        f"- CedarDB log: `{CEDAR_LOG}`",
+        f"- DuckDB log: `{DUCK_LOG}`",
+    ]
+    REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    duck_log_rows = duck.execute(
+        """
+        SELECT timestamp, type, log_level, message
+        FROM duckdb_logs()
+        ORDER BY timestamp
+        """
+    ).fetchall()
+    DUCK_LOG.write_text(
+        "".join(f"{ts}\t{typ}\t{lvl}\t{msg}\n" for ts, typ, lvl, msg in duck_log_rows),
+        encoding="utf-8",
+    )
+
+    snow_cur.close()
+    snow.close()
+    cedar.close()
+    duck.close()
+
+    logs = subprocess.run(
+        RUNTIME + ["logs", CEDAR_CONTAINER],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ).stdout
+    CEDAR_LOG.write_text(logs, encoding="utf-8")
+    subprocess.run(RUNTIME + ["rm", "-f", CEDAR_CONTAINER], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    print(f"\nReport: {REPORT}")
+    print(f"CedarDB log: {CEDAR_LOG}")
+    print(f"DuckDB log: {DUCK_LOG}")
+
+
+if __name__ == "__main__":
+    main()

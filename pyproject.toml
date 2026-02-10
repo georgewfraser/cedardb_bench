@@ -1,0 +1,12 @@
+[project]
+name = "cedardb-bench"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "duckdb",
+  "psycopg[binary]",
+  "snowflake-connector-python",
+]
+
+[tool.uv]
+package = false
