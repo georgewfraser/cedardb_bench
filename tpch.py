@@ -8,6 +8,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -26,6 +27,17 @@ TABLES = [
     "orders",
     "lineitem",
 ]
+
+PRIMARY_KEY_COLUMNS = {
+    "region": ["r_regionkey"],
+    "nation": ["n_nationkey"],
+    "part": ["p_partkey"],
+    "supplier": ["s_suppkey"],
+    "partsupp": ["ps_partkey", "ps_suppkey"],
+    "customer": ["c_custkey"],
+    "orders": ["o_orderkey"],
+    "lineitem": ["l_orderkey", "l_linenumber"],
+}
 
 DEFAULT_SCALE_FACTOR = 0.01
 QUERY_START = 1
@@ -133,6 +145,27 @@ def run_clickhouse_sql(sql: str) -> str:
         f"http://127.0.0.1:{CLICKHOUSE_HTTP_PORT}/?wait_end_of_query=1&max_threads=8&user=default&password={CLICKHOUSE_PASSWORD}",
         sql,
     )
+
+
+def run_cedardb_sql(conn: psycopg.Connection, sql: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(sql)
+        cur.fetchall()
+
+
+def build_warmup_sql(table: str, ident: Callable[[str], str]) -> str:
+    order_by = ", ".join(ident(col) for col in PRIMARY_KEY_COLUMNS[table])
+    return f"SELECT * FROM {ident(table)} ORDER BY {order_by} LIMIT 20"
+
+
+def warmup_destination(
+    name: str,
+    run_sql: Callable[[str], object],
+    ident: Callable[[str], str],
+) -> None:
+    print(f"Warming up {name}...")
+    for table in TABLES:
+        run_sql(build_warmup_sql(table, ident))
 
 
 def geomean(values: dict[int, int]) -> float:
@@ -427,6 +460,7 @@ def main() -> None:
         )
         database_x.commit()
 
+    warmup_destination("DuckDB", run_duckdb_sql, qident)
     print("Benchmarking DuckDB...")
     duck_times: dict[int, int] = {}
     for q in range(QUERY_START, QUERY_END + 1):
@@ -435,16 +469,16 @@ def main() -> None:
         duck_times[q] = (time.perf_counter_ns() - start) // 1_000_000
         print(f"  DuckDB Q{q}: {duck_times[q]} ms")
 
+    warmup_destination("CedarDB", lambda sql: run_cedardb_sql(cedar, sql), qident)
     print("Benchmarking CedarDB...")
     cedar_times: dict[int, int] = {}
     for q in range(QUERY_START, QUERY_END + 1):
         start = time.perf_counter_ns()
-        with cedar.cursor() as cur:
-            cur.execute(queries[q])
-            cur.fetchall()
+        run_cedardb_sql(cedar, queries[q])
         cedar_times[q] = (time.perf_counter_ns() - start) // 1_000_000
         print(f"  CedarDB Q{q}: {cedar_times[q]} ms")
 
+    warmup_destination("ClickHouse", run_clickhouse_sql, lambda s: s)
     print("Benchmarking ClickHouse...")
     clickhouse_times: dict[int, int] = {}
     for q in range(QUERY_START, QUERY_END + 1):
@@ -453,6 +487,7 @@ def main() -> None:
         clickhouse_times[q] = (time.perf_counter_ns() - start) // 1_000_000
         print(f"  ClickHouse Q{q}: {clickhouse_times[q]} ms")
 
+    warmup_destination("Database X", lambda sql: run_database_x_sql(database_x, sql), lambda s: s)
     print("Benchmarking Database X...")
     database_x_times: dict[int, int] = {}
     for q in range(QUERY_START, QUERY_END + 1):
