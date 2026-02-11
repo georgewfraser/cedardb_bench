@@ -29,6 +29,7 @@ Run the benchmark with:
 DuckDB runs on the host machine.
 Snowflake runs remotely.
 CedarDB runs in a container started by `tpch.py`.
+Containers are run with Colima via `colima nerdctl` (not Docker CLI).
 
 # Query files
 TPC-H SQL files are checked into the top-level `queries/` directory.

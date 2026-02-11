@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import atexit
 import argparse
 import math
 import shutil
@@ -53,6 +54,7 @@ CEDAR_PASSWORD = "cedar"
 CLICKHOUSE_CONTAINER = "clickhouse-tpch"
 CLICKHOUSE_HTTP_PORT = 8123
 CLICKHOUSE_PASSWORD = "clickhouse"
+BENCH_CONTAINERS = [DUCKDB_CONTAINER, CEDAR_CONTAINER, CLICKHOUSE_CONTAINER]
 
 ROOT = Path(__file__).resolve().parent
 QUERIES_DIR = ROOT / "queries"
@@ -168,6 +170,10 @@ def warmup_destination(
         run_sql(build_warmup_sql(table, ident))
 
 
+def clickhouse_order_by(table: str) -> str:
+    return "(" + ", ".join(PRIMARY_KEY_COLUMNS[table]) + ")"
+
+
 def geomean(values: dict[int, int]) -> float:
     return math.exp(sum(math.log(max(v, 1)) for v in values.values()) / len(values))
 
@@ -193,7 +199,19 @@ def scale_factor_key(value: float) -> str:
     return format(value, "g").replace(".", "_").replace("-", "m")
 
 
+def cleanup_benchmark_containers() -> None:
+    for container in BENCH_CONTAINERS:
+        subprocess.run(
+            RUNTIME + ["rm", "-f", container],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+
 def main() -> None:
+    atexit.register(cleanup_benchmark_containers)
     args = parse_args()
     scale_factor = args.scale_factor
     scale_key = scale_factor_key(scale_factor)
@@ -397,12 +415,22 @@ def main() -> None:
     )
     for table in TABLES:
         run_clickhouse_sql(f"DROP TABLE IF EXISTS {table}")
+        order_by = clickhouse_order_by(table)
         run_clickhouse_sql(
             f"""
             CREATE TABLE {table}
             ENGINE = MergeTree
-            ORDER BY tuple()
+            ORDER BY {order_by}
+            SETTINGS allow_nullable_key = 1
             AS SELECT *
+            FROM file('data_parquet/{table}.parquet', Parquet)
+            LIMIT 0
+            """
+        )
+        run_clickhouse_sql(
+            f"""
+            INSERT INTO {table}
+            SELECT *
             FROM file('data_parquet/{table}.parquet', Parquet)
             """
         )
@@ -569,28 +597,6 @@ def main() -> None:
         text=True,
     ).stdout
     CLICKHOUSE_LOG.write_text(clickhouse_logs, encoding="utf-8")
-
-    subprocess.run(
-        RUNTIME + ["rm", "-f", DUCKDB_CONTAINER],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    subprocess.run(
-        RUNTIME + ["rm", "-f", CEDAR_CONTAINER],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    subprocess.run(
-        RUNTIME + ["rm", "-f", CLICKHOUSE_CONTAINER],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
 
     print(f"\nReport: {display_path(REPORT)}")
     print(f"DuckDB log: {display_path(DUCK_LOG)}")
