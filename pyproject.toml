@@ -5,7 +5,7 @@ requires-python = ">=3.12"
 dependencies = [
   "duckdb",
   "psycopg[binary]",
-  "snowflake-connector-python",
+  "snowflake-connector-python[secure-local-storage]",
 ]
 
 [tool.uv]

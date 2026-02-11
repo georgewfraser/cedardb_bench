@@ -9,6 +9,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import unquote
 
 import duckdb
 import psycopg
@@ -31,6 +32,9 @@ QUERY_START = 1
 QUERY_END = 22
 
 RUNTIME = ["colima", "nerdctl", "--"]
+DUCKDB_CONTAINER = "duckdb-tpch"
+DUCKDB_HTTP_PORT = 58080
+DUCKDB_IMAGE = "ghcr.io/astral-sh/uv:python3.13-bookworm-slim"
 CEDAR_CONTAINER = "cedardb-tpch"
 CEDAR_PORT = 55432
 CEDAR_PASSWORD = "cedar"
@@ -44,10 +48,13 @@ LOG_DIR = ROOT / "tpch_logs"
 ARTIFACT_ROOT = ROOT / "tpch_artifacts"
 DATA_DIR = ARTIFACT_ROOT / "data_parquet"
 RESULT_DIR = ARTIFACT_ROOT / "results"
+
 DUCK_LOG = LOG_DIR / "duckdb.log"
 CEDAR_LOG = LOG_DIR / "cedardb.log"
 CLICKHOUSE_LOG = LOG_DIR / "clickhouse.log"
+
 REPORT = ROOT / "REPORT.md"
+
 DUCK_TSV = RESULT_DIR / "duckdb.tsv"
 CEDAR_TSV = RESULT_DIR / "cedardb.tsv"
 CLICKHOUSE_TSV = RESULT_DIR / "clickhouse.tsv"
@@ -103,18 +110,29 @@ def run_database_x_sql(conn: snowflake.connector.SnowflakeConnection, sql: str) 
             pass
 
 
-def run_clickhouse_sql(sql: str) -> str:
+def run_http_sql(url: str, sql: str) -> str:
     req = urllib.request.Request(
-        f"http://127.0.0.1:{CLICKHOUSE_HTTP_PORT}/?wait_end_of_query=1&max_threads=8&user=default&password={CLICKHOUSE_PASSWORD}",
+        url,
         data=sql.encode("utf-8"),
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=300) as resp:
             return resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ClickHouse HTTP {exc.code}: {body}") from exc
+        raise RuntimeError(f"HTTP {exc.code}: {body}") from exc
+
+
+def run_duckdb_sql(sql: str) -> str:
+    return run_http_sql(f"http://127.0.0.1:{DUCKDB_HTTP_PORT}/query", sql)
+
+
+def run_clickhouse_sql(sql: str) -> str:
+    return run_http_sql(
+        f"http://127.0.0.1:{CLICKHOUSE_HTTP_PORT}/?wait_end_of_query=1&max_threads=8&user=default&password={CLICKHOUSE_PASSWORD}",
+        sql,
+    )
 
 
 def geomean(values: dict[int, int]) -> float:
@@ -138,9 +156,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def scale_factor_key(value: float) -> str:
+    return format(value, "g").replace(".", "_").replace("-", "m")
+
+
 def main() -> None:
     args = parse_args()
     scale_factor = args.scale_factor
+    scale_key = scale_factor_key(scale_factor)
 
     print("Preparing directories...")
     if ARTIFACT_ROOT.exists():
@@ -178,18 +201,65 @@ def main() -> None:
         gen.execute(
             f"COPY {qident(table)} TO {qlit(str(DATA_DIR / (table + '.parquet')))} (FORMAT PARQUET)"
         )
+    gen.close()
+
+    print("Starting DuckDB container...")
+    subprocess.run(
+        RUNTIME + ["rm", "-f", DUCKDB_CONTAINER],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    subprocess.run(
+        RUNTIME
+        + [
+            "run",
+            "-d",
+            "--name",
+            DUCKDB_CONTAINER,
+            "--platform",
+            "linux/arm64",
+            "--cpus",
+            "8",
+            "-p",
+            f"{DUCKDB_HTTP_PORT}:8000",
+            "-v",
+            f"{ROOT}:/repo",
+            "-v",
+            f"{ARTIFACT_ROOT}:/bench",
+            DUCKDB_IMAGE,
+            "uv",
+            "run",
+            "--no-project",
+            "--with",
+            "duckdb",
+            "/repo/duckdb_server.py",
+            "--db-path",
+            "/bench/duckdb_tpch.duckdb",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8000",
+            "--threads",
+            "8",
+        ],
+        check=True,
+    )
+    while True:
+        try:
+            run_duckdb_sql("SELECT 1")
+            break
+        except Exception:
+            time.sleep(0.5)
 
     print("Loading DuckDB...")
-    duck = duckdb.connect(str(ARTIFACT_ROOT / "duckdb_tpch.duckdb"))
-    duck.execute("PRAGMA threads=8")
-    duck.execute("SET enable_logging=true")
-    duck.execute("SET logging_storage='memory'")
     for table in TABLES:
         cols = ", ".join(f"{qident(c)} {t}" for c, t in schema[table])
-        duck.execute(f"DROP TABLE IF EXISTS {qident(table)}")
-        duck.execute(f"CREATE TABLE {qident(table)} ({cols})")
-        duck.execute(
-            f"COPY {qident(table)} FROM {qlit(str(DATA_DIR / (table + '.parquet')))} (FORMAT PARQUET)"
+        run_duckdb_sql(f"DROP TABLE IF EXISTS {qident(table)}")
+        run_duckdb_sql(f"CREATE TABLE {qident(table)} ({cols})")
+        run_duckdb_sql(
+            f"COPY {qident(table)} FROM {qlit('/bench/data_parquet/' + table + '.parquet')} (FORMAT PARQUET)"
         )
 
     print("Starting CedarDB container...")
@@ -219,7 +289,6 @@ def main() -> None:
         ],
         check=True,
     )
-
     cedar = None
     while cedar is None:
         try:
@@ -274,7 +343,6 @@ def main() -> None:
         ],
         check=True,
     )
-
     while True:
         try:
             run_clickhouse_sql("SELECT 1")
@@ -321,34 +389,49 @@ def main() -> None:
     database_x_cur = database_x.cursor()
 
     print("Loading Database X...")
-    database_x_cur.execute("CREATE OR REPLACE TEMPORARY STAGE tpch_parquet_stage")
+    database_x_cur.execute("CREATE STAGE IF NOT EXISTS tpch_parquet_stage")
+    stage_dir = f"@tpch_parquet_stage/sf_{scale_key}"
+    staged_basenames: set[str] = set()
+    try:
+        database_x_cur.execute(f"LIST {stage_dir}")
+        for row in database_x_cur.fetchall():
+            if not row:
+                continue
+            stage_path = str(row[0])
+            basename = Path(unquote(stage_path)).name
+            if basename:
+                staged_basenames.add(basename)
+    except ProgrammingError:
+        pass
     for table in TABLES:
         cols = ", ".join(f"{c} {map_type_to_database_x(t)}" for c, t in schema[table])
         database_x_cur.execute(f"CREATE OR REPLACE TABLE {table} ({cols})")
         parquet_file = (DATA_DIR / f"{table}.parquet").resolve().as_posix()
-        stage_path = f"@tpch_parquet_stage/{table}"
-        database_x_cur.execute(f"REMOVE {stage_path}")
-        database_x_cur.execute(
-            f"PUT {qlit('file://' + parquet_file)} {stage_path} AUTO_COMPRESS=FALSE OVERWRITE=TRUE"
-        )
+        stage_file = f"{stage_dir}/{table}.parquet"
+        file_in_stage = f"{table}.parquet" in staged_basenames
+        if file_in_stage:
+            print(f"  Database X stage file exists, skipping PUT: {table}.parquet")
+        else:
+            print(f"  Database X PUT: {table}.parquet")
+            database_x_cur.execute(
+                f"PUT {qlit('file://' + parquet_file)} {stage_dir} AUTO_COMPRESS=FALSE OVERWRITE=FALSE"
+            )
+            staged_basenames.add(f"{table}.parquet")
         database_x_cur.execute(
             f"""
             COPY INTO {table}
-            FROM {stage_path}
+            FROM {stage_file}
             FILE_FORMAT = (TYPE = PARQUET)
             MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE
-            PURGE = TRUE
             """
         )
         database_x.commit()
-
-    gen.close()
 
     print("Benchmarking DuckDB...")
     duck_times: dict[int, int] = {}
     for q in range(QUERY_START, QUERY_END + 1):
         start = time.perf_counter_ns()
-        duck.execute(queries[q]).fetchall()
+        run_duckdb_sql(queries[q])
         duck_times[q] = (time.perf_counter_ns() - start) // 1_000_000
         print(f"  DuckDB Q{q}: {duck_times[q]} ms")
 
@@ -393,20 +476,18 @@ def main() -> None:
         "## What Was Done",
         f"1. Generated TPC-H data in host DuckDB at SF={scale_factor}.",
         f"2. Wrote Parquet files to `{display_path(DATA_DIR)}` in the current working directory.",
-        "3. Loaded host DuckDB, containerized CedarDB, and containerized ClickHouse from the same Parquet files.",
-        "4. Loaded Database X from the same Parquet files via `PUT` + `COPY INTO` using connection `fivetran`.",
-        "5. Ran Q1..Q22 once per engine using the same SQL files in `queries/`.",
+        "3. Loaded and benchmarked DuckDB through `duckdb_server.py` in a linux/arm64 container with 8 CPUs.",
+        "4. Loaded and benchmarked CedarDB and ClickHouse in linux/arm64 containers with 8 CPUs.",
+        "5. Loaded and benchmarked Database X from the same Parquet files; staged files persist per scale factor to skip repeated PUTs.",
         "",
         "## Results",
         "| Query | DuckDB (ms) | CedarDB (ms) | ClickHouse (ms) | Database X (ms) |",
         "|---:|---:|---:|---:|---:|",
     ]
     for q in range(QUERY_START, QUERY_END + 1):
-        d = duck_times[q]
-        c = cedar_times[q]
-        h = clickhouse_times[q]
-        s = database_x_times[q]
-        lines.append(f"| Q{q} | {d} | {c} | {h} | {s} |")
+        lines.append(
+            f"| Q{q} | {duck_times[q]} | {cedar_times[q]} | {clickhouse_times[q]} | {database_x_times[q]} |"
+        )
     lines.append(
         f"| Geomean | {duck_geo:.3f} | {cedar_geo:.3f} | {clickhouse_geo:.3f} | {database_x_geo:.3f} |"
     )
@@ -419,23 +500,11 @@ def main() -> None:
         f"- Database X timings: `{display_path(DATABASE_X_TSV)}`",
         f"- Query files: `{display_path(QUERIES_DIR)}`",
         f"- Parquet data: `{display_path(DATA_DIR)}`",
+        f"- DuckDB log: `{display_path(DUCK_LOG)}`",
         f"- CedarDB log: `{display_path(CEDAR_LOG)}`",
         f"- ClickHouse log: `{display_path(CLICKHOUSE_LOG)}`",
-        f"- DuckDB log: `{display_path(DUCK_LOG)}`",
     ]
     REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    duck_log_rows = duck.execute(
-        """
-        SELECT timestamp, type, log_level, message
-        FROM duckdb_logs()
-        ORDER BY timestamp
-        """
-    ).fetchall()
-    DUCK_LOG.write_text(
-        "".join(f"{ts}\t{typ}\t{lvl}\t{msg}\n" for ts, typ, lvl, msg in duck_log_rows),
-        encoding="utf-8",
-    )
 
     for table in TABLES:
         database_x_cur.execute(f"DROP TABLE IF EXISTS {table}")
@@ -443,22 +512,21 @@ def main() -> None:
     database_x_cur.close()
     database_x.close()
     cedar.close()
-    duck.close()
 
-    logs = subprocess.run(
+    duckdb_logs = subprocess.run(
+        RUNTIME + ["logs", DUCKDB_CONTAINER],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ).stdout
+    DUCK_LOG.write_text(duckdb_logs, encoding="utf-8")
+    cedar_logs = subprocess.run(
         RUNTIME + ["logs", CEDAR_CONTAINER],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     ).stdout
-    CEDAR_LOG.write_text(logs, encoding="utf-8")
-    subprocess.run(
-        RUNTIME + ["rm", "-f", CEDAR_CONTAINER],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    CEDAR_LOG.write_text(cedar_logs, encoding="utf-8")
     clickhouse_logs = subprocess.run(
         RUNTIME + ["logs", CLICKHOUSE_CONTAINER],
         stdout=subprocess.PIPE,
@@ -466,6 +534,21 @@ def main() -> None:
         text=True,
     ).stdout
     CLICKHOUSE_LOG.write_text(clickhouse_logs, encoding="utf-8")
+
+    subprocess.run(
+        RUNTIME + ["rm", "-f", DUCKDB_CONTAINER],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    subprocess.run(
+        RUNTIME + ["rm", "-f", CEDAR_CONTAINER],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     subprocess.run(
         RUNTIME + ["rm", "-f", CLICKHOUSE_CONTAINER],
         check=False,
@@ -475,9 +558,9 @@ def main() -> None:
     )
 
     print(f"\nReport: {display_path(REPORT)}")
+    print(f"DuckDB log: {display_path(DUCK_LOG)}")
     print(f"CedarDB log: {display_path(CEDAR_LOG)}")
     print(f"ClickHouse log: {display_path(CLICKHOUSE_LOG)}")
-    print(f"DuckDB log: {display_path(DUCK_LOG)}")
 
 
 if __name__ == "__main__":
