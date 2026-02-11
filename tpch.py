@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import time
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import duckdb
@@ -32,6 +34,9 @@ RUNTIME = ["colima", "nerdctl", "--"]
 CEDAR_CONTAINER = "cedardb-tpch"
 CEDAR_PORT = 55432
 CEDAR_PASSWORD = "cedar"
+CLICKHOUSE_CONTAINER = "clickhouse-tpch"
+CLICKHOUSE_HTTP_PORT = 8123
+CLICKHOUSE_PASSWORD = "clickhouse"
 
 ROOT = Path(__file__).resolve().parent
 QUERIES_DIR = ROOT / "queries"
@@ -41,9 +46,11 @@ DATA_DIR = ARTIFACT_ROOT / "data_parquet"
 RESULT_DIR = ARTIFACT_ROOT / "results"
 DUCK_LOG = LOG_DIR / "duckdb.log"
 CEDAR_LOG = LOG_DIR / "cedardb.log"
+CLICKHOUSE_LOG = LOG_DIR / "clickhouse.log"
 REPORT = ROOT / "REPORT.md"
 DUCK_TSV = RESULT_DIR / "duckdb.tsv"
 CEDAR_TSV = RESULT_DIR / "cedardb.tsv"
+CLICKHOUSE_TSV = RESULT_DIR / "clickhouse.tsv"
 SNOW_TSV = RESULT_DIR / "snowflake.tsv"
 
 
@@ -96,14 +103,22 @@ def run_snowflake_sql(conn: snowflake.connector.SnowflakeConnection, sql: str) -
             pass
 
 
+def run_clickhouse_sql(sql: str) -> str:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{CLICKHOUSE_HTTP_PORT}/?wait_end_of_query=1&max_threads=8&user=default&password={CLICKHOUSE_PASSWORD}",
+        data=sql.encode("utf-8"),
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ClickHouse HTTP {exc.code}: {body}") from exc
+
+
 def geomean(values: dict[int, int]) -> float:
     return math.exp(sum(math.log(max(v, 1)) for v in values.values()) / len(values))
-
-
-def ratio(a: float, b: float) -> str:
-    if b == 0:
-        return "inf"
-    return f"{a / b:.3f}"
 
 
 def write_tsv(path: Path, times: dict[int, int]) -> None:
@@ -192,6 +207,8 @@ def main() -> None:
             "-d",
             "--name",
             CEDAR_CONTAINER,
+            "--cpus",
+            "8",
             "-p",
             f"{CEDAR_PORT}:5432",
             "-v",
@@ -228,6 +245,67 @@ def main() -> None:
                 f"COPY {qident(table)} FROM {qlit('/bench/data_parquet/' + table + '.parquet')} WITH (FORMAT parquet)"
             )
 
+    print("Starting ClickHouse container...")
+    subprocess.run(
+        RUNTIME + ["rm", "-f", CLICKHOUSE_CONTAINER],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    subprocess.run(
+        RUNTIME
+        + [
+            "run",
+            "-d",
+            "--name",
+            CLICKHOUSE_CONTAINER,
+            "--platform",
+            "linux/arm64",
+            "--cpus",
+            "8",
+            "-p",
+            f"{CLICKHOUSE_HTTP_PORT}:8123",
+            "-v",
+            f"{ARTIFACT_ROOT}:/bench",
+            "-e",
+            f"CLICKHOUSE_PASSWORD={CLICKHOUSE_PASSWORD}",
+            "docker.io/clickhouse/clickhouse-server:latest",
+        ],
+        check=True,
+    )
+
+    while True:
+        try:
+            run_clickhouse_sql("SELECT 1")
+            break
+        except Exception:
+            time.sleep(0.5)
+
+    print("Loading ClickHouse...")
+    subprocess.run(
+        RUNTIME
+        + [
+            "exec",
+            CLICKHOUSE_CONTAINER,
+            "sh",
+            "-lc",
+            "mkdir -p /var/lib/clickhouse/user_files/data_parquet && cp /bench/data_parquet/*.parquet /var/lib/clickhouse/user_files/data_parquet/",
+        ],
+        check=True,
+    )
+    for table in TABLES:
+        run_clickhouse_sql(f"DROP TABLE IF EXISTS {table}")
+        run_clickhouse_sql(
+            f"""
+            CREATE TABLE {table}
+            ENGINE = MergeTree
+            ORDER BY tuple()
+            AS SELECT *
+            FROM file('data_parquet/{table}.parquet', Parquet)
+            """
+        )
+
     print("Connecting to Snowflake...")
     snow_cfg = tomllib.loads(
         (
@@ -246,7 +324,7 @@ def main() -> None:
     snow_cur.execute("CREATE OR REPLACE TEMPORARY STAGE tpch_parquet_stage")
     for table in TABLES:
         cols = ", ".join(f"{c} {map_type_to_snowflake(t)}" for c, t in schema[table])
-        snow_cur.execute(f"CREATE OR REPLACE TEMPORARY TABLE {table} ({cols})")
+        snow_cur.execute(f"CREATE OR REPLACE TABLE {table} ({cols})")
         parquet_file = (DATA_DIR / f"{table}.parquet").resolve().as_posix()
         stage_path = f"@tpch_parquet_stage/{table}"
         snow_cur.execute(f"REMOVE {stage_path}")
@@ -284,6 +362,14 @@ def main() -> None:
         cedar_times[q] = (time.perf_counter_ns() - start) // 1_000_000
         print(f"  CedarDB Q{q}: {cedar_times[q]} ms")
 
+    print("Benchmarking ClickHouse...")
+    clickhouse_times: dict[int, int] = {}
+    for q in range(QUERY_START, QUERY_END + 1):
+        start = time.perf_counter_ns()
+        run_clickhouse_sql(queries[q])
+        clickhouse_times[q] = (time.perf_counter_ns() - start) // 1_000_000
+        print(f"  ClickHouse Q{q}: {clickhouse_times[q]} ms")
+
     print("Benchmarking Snowflake...")
     snow_times: dict[int, int] = {}
     for q in range(QUERY_START, QUERY_END + 1):
@@ -294,45 +380,47 @@ def main() -> None:
 
     write_tsv(DUCK_TSV, duck_times)
     write_tsv(CEDAR_TSV, cedar_times)
+    write_tsv(CLICKHOUSE_TSV, clickhouse_times)
     write_tsv(SNOW_TSV, snow_times)
 
     duck_geo = geomean(duck_times)
     cedar_geo = geomean(cedar_times)
+    clickhouse_geo = geomean(clickhouse_times)
     snow_geo = geomean(snow_times)
-
     lines = [
-        f"# TPC-H SF{scale_factor} Benchmark Report (DuckDB vs CedarDB vs Snowflake)",
+        f"# TPC-H SF{scale_factor} Benchmark Report (DuckDB vs CedarDB vs ClickHouse vs Snowflake)",
         "",
         "## What Was Done",
         f"1. Generated TPC-H data in host DuckDB at SF={scale_factor}.",
         f"2. Wrote Parquet files to `{display_path(DATA_DIR)}` in the current working directory.",
-        "3. Loaded host DuckDB and containerized CedarDB from the same Parquet files.",
+        "3. Loaded host DuckDB, containerized CedarDB, and containerized ClickHouse from the same Parquet files.",
         "4. Loaded Snowflake from the same Parquet files via `PUT` + `COPY INTO` using connection `fivetran`.",
-        "5. Ran Q1..Q22 once per engine.",
+        "5. Ran Q1..Q22 once per engine using the same SQL files in `queries/`.",
         "",
         "## Results",
-        "| Query | DuckDB (ms) | CedarDB (ms) | Snowflake (ms) | CedarDB / DuckDB | Snowflake / DuckDB |",
-        "|---:|---:|---:|---:|---:|---:|",
+        "| Query | DuckDB (ms) | CedarDB (ms) | ClickHouse (ms) | Snowflake (ms) |",
+        "|---:|---:|---:|---:|---:|",
     ]
-
     for q in range(QUERY_START, QUERY_END + 1):
         d = duck_times[q]
         c = cedar_times[q]
+        h = clickhouse_times[q]
         s = snow_times[q]
-        lines.append(f"| Q{q} | {d} | {c} | {s} | {ratio(c, d)} | {ratio(s, d)} |")
-
+        lines.append(f"| Q{q} | {d} | {c} | {h} | {s} |")
     lines.append(
-        f"| Geomean | {duck_geo:.3f} | {cedar_geo:.3f} | {snow_geo:.3f} | {ratio(cedar_geo, duck_geo)} | {ratio(snow_geo, duck_geo)} |"
+        f"| Geomean | {duck_geo:.3f} | {cedar_geo:.3f} | {clickhouse_geo:.3f} | {snow_geo:.3f} |"
     )
     lines += [
         "",
         "## Artifacts",
         f"- DuckDB timings: `{display_path(DUCK_TSV)}`",
         f"- CedarDB timings: `{display_path(CEDAR_TSV)}`",
+        f"- ClickHouse timings: `{display_path(CLICKHOUSE_TSV)}`",
         f"- Snowflake timings: `{display_path(SNOW_TSV)}`",
         f"- Query files: `{display_path(QUERIES_DIR)}`",
         f"- Parquet data: `{display_path(DATA_DIR)}`",
         f"- CedarDB log: `{display_path(CEDAR_LOG)}`",
+        f"- ClickHouse log: `{display_path(CLICKHOUSE_LOG)}`",
         f"- DuckDB log: `{display_path(DUCK_LOG)}`",
     ]
     REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -349,6 +437,9 @@ def main() -> None:
         encoding="utf-8",
     )
 
+    for table in TABLES:
+        snow_cur.execute(f"DROP TABLE IF EXISTS {table}")
+    snow.commit()
     snow_cur.close()
     snow.close()
     cedar.close()
@@ -368,9 +459,24 @@ def main() -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
+    clickhouse_logs = subprocess.run(
+        RUNTIME + ["logs", CLICKHOUSE_CONTAINER],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ).stdout
+    CLICKHOUSE_LOG.write_text(clickhouse_logs, encoding="utf-8")
+    subprocess.run(
+        RUNTIME + ["rm", "-f", CLICKHOUSE_CONTAINER],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
 
     print(f"\nReport: {display_path(REPORT)}")
     print(f"CedarDB log: {display_path(CEDAR_LOG)}")
+    print(f"ClickHouse log: {display_path(CLICKHOUSE_LOG)}")
     print(f"DuckDB log: {display_path(DUCK_LOG)}")
 
 
