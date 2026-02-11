@@ -51,7 +51,7 @@ REPORT = ROOT / "REPORT.md"
 DUCK_TSV = RESULT_DIR / "duckdb.tsv"
 CEDAR_TSV = RESULT_DIR / "cedardb.tsv"
 CLICKHOUSE_TSV = RESULT_DIR / "clickhouse.tsv"
-SNOW_TSV = RESULT_DIR / "snowflake.tsv"
+DATABASE_X_TSV = RESULT_DIR / "database_x.tsv"
 
 
 def qident(s: str) -> str:
@@ -62,7 +62,7 @@ def qlit(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
-def map_type_to_snowflake(dtype: str) -> str:
+def map_type_to_database_x(dtype: str) -> str:
     t = dtype.upper()
     if t.startswith("DECIMAL(") or t.startswith("NUMERIC("):
         return t.replace("DECIMAL", "NUMBER").replace("NUMERIC", "NUMBER")
@@ -92,7 +92,7 @@ def map_type_to_snowflake(dtype: str) -> str:
     return "VARCHAR"
 
 
-def run_snowflake_sql(conn: snowflake.connector.SnowflakeConnection, sql: str) -> None:
+def run_database_x_sql(conn: snowflake.connector.SnowflakeConnection, sql: str) -> None:
     last = None
     for cur in conn.execute_string(sql):
         last = cur
@@ -306,8 +306,8 @@ def main() -> None:
             """
         )
 
-    print("Connecting to Snowflake...")
-    snow_cfg = tomllib.loads(
+    print("Connecting to Database X...")
+    database_x_cfg = tomllib.loads(
         (
             Path.home()
             / "Library"
@@ -316,22 +316,22 @@ def main() -> None:
             / "config.toml"
         ).read_text(encoding="utf-8")
     )["connections"]["fivetran"]
-    snow = snowflake.connector.connect(**snow_cfg)
-    snow.autocommit(False)
-    snow_cur = snow.cursor()
+    database_x = snowflake.connector.connect(**database_x_cfg)
+    database_x.autocommit(False)
+    database_x_cur = database_x.cursor()
 
-    print("Loading Snowflake...")
-    snow_cur.execute("CREATE OR REPLACE TEMPORARY STAGE tpch_parquet_stage")
+    print("Loading Database X...")
+    database_x_cur.execute("CREATE OR REPLACE TEMPORARY STAGE tpch_parquet_stage")
     for table in TABLES:
-        cols = ", ".join(f"{c} {map_type_to_snowflake(t)}" for c, t in schema[table])
-        snow_cur.execute(f"CREATE OR REPLACE TABLE {table} ({cols})")
+        cols = ", ".join(f"{c} {map_type_to_database_x(t)}" for c, t in schema[table])
+        database_x_cur.execute(f"CREATE OR REPLACE TABLE {table} ({cols})")
         parquet_file = (DATA_DIR / f"{table}.parquet").resolve().as_posix()
         stage_path = f"@tpch_parquet_stage/{table}"
-        snow_cur.execute(f"REMOVE {stage_path}")
-        snow_cur.execute(
+        database_x_cur.execute(f"REMOVE {stage_path}")
+        database_x_cur.execute(
             f"PUT {qlit('file://' + parquet_file)} {stage_path} AUTO_COMPRESS=FALSE OVERWRITE=TRUE"
         )
-        snow_cur.execute(
+        database_x_cur.execute(
             f"""
             COPY INTO {table}
             FROM {stage_path}
@@ -340,7 +340,7 @@ def main() -> None:
             PURGE = TRUE
             """
         )
-        snow.commit()
+        database_x.commit()
 
     gen.close()
 
@@ -370,45 +370,45 @@ def main() -> None:
         clickhouse_times[q] = (time.perf_counter_ns() - start) // 1_000_000
         print(f"  ClickHouse Q{q}: {clickhouse_times[q]} ms")
 
-    print("Benchmarking Snowflake...")
-    snow_times: dict[int, int] = {}
+    print("Benchmarking Database X...")
+    database_x_times: dict[int, int] = {}
     for q in range(QUERY_START, QUERY_END + 1):
         start = time.perf_counter_ns()
-        run_snowflake_sql(snow, queries[q])
-        snow_times[q] = (time.perf_counter_ns() - start) // 1_000_000
-        print(f"  Snowflake Q{q}: {snow_times[q]} ms")
+        run_database_x_sql(database_x, queries[q])
+        database_x_times[q] = (time.perf_counter_ns() - start) // 1_000_000
+        print(f"  Database X Q{q}: {database_x_times[q]} ms")
 
     write_tsv(DUCK_TSV, duck_times)
     write_tsv(CEDAR_TSV, cedar_times)
     write_tsv(CLICKHOUSE_TSV, clickhouse_times)
-    write_tsv(SNOW_TSV, snow_times)
+    write_tsv(DATABASE_X_TSV, database_x_times)
 
     duck_geo = geomean(duck_times)
     cedar_geo = geomean(cedar_times)
     clickhouse_geo = geomean(clickhouse_times)
-    snow_geo = geomean(snow_times)
+    database_x_geo = geomean(database_x_times)
     lines = [
-        f"# TPC-H SF{scale_factor} Benchmark Report (DuckDB vs CedarDB vs ClickHouse vs Snowflake)",
+        f"# TPC-H SF{scale_factor} Benchmark Report (DuckDB vs CedarDB vs ClickHouse vs Database X)",
         "",
         "## What Was Done",
         f"1. Generated TPC-H data in host DuckDB at SF={scale_factor}.",
         f"2. Wrote Parquet files to `{display_path(DATA_DIR)}` in the current working directory.",
         "3. Loaded host DuckDB, containerized CedarDB, and containerized ClickHouse from the same Parquet files.",
-        "4. Loaded Snowflake from the same Parquet files via `PUT` + `COPY INTO` using connection `fivetran`.",
+        "4. Loaded Database X from the same Parquet files via `PUT` + `COPY INTO` using connection `fivetran`.",
         "5. Ran Q1..Q22 once per engine using the same SQL files in `queries/`.",
         "",
         "## Results",
-        "| Query | DuckDB (ms) | CedarDB (ms) | ClickHouse (ms) | Snowflake (ms) |",
+        "| Query | DuckDB (ms) | CedarDB (ms) | ClickHouse (ms) | Database X (ms) |",
         "|---:|---:|---:|---:|---:|",
     ]
     for q in range(QUERY_START, QUERY_END + 1):
         d = duck_times[q]
         c = cedar_times[q]
         h = clickhouse_times[q]
-        s = snow_times[q]
+        s = database_x_times[q]
         lines.append(f"| Q{q} | {d} | {c} | {h} | {s} |")
     lines.append(
-        f"| Geomean | {duck_geo:.3f} | {cedar_geo:.3f} | {clickhouse_geo:.3f} | {snow_geo:.3f} |"
+        f"| Geomean | {duck_geo:.3f} | {cedar_geo:.3f} | {clickhouse_geo:.3f} | {database_x_geo:.3f} |"
     )
     lines += [
         "",
@@ -416,7 +416,7 @@ def main() -> None:
         f"- DuckDB timings: `{display_path(DUCK_TSV)}`",
         f"- CedarDB timings: `{display_path(CEDAR_TSV)}`",
         f"- ClickHouse timings: `{display_path(CLICKHOUSE_TSV)}`",
-        f"- Snowflake timings: `{display_path(SNOW_TSV)}`",
+        f"- Database X timings: `{display_path(DATABASE_X_TSV)}`",
         f"- Query files: `{display_path(QUERIES_DIR)}`",
         f"- Parquet data: `{display_path(DATA_DIR)}`",
         f"- CedarDB log: `{display_path(CEDAR_LOG)}`",
@@ -438,10 +438,10 @@ def main() -> None:
     )
 
     for table in TABLES:
-        snow_cur.execute(f"DROP TABLE IF EXISTS {table}")
-    snow.commit()
-    snow_cur.close()
-    snow.close()
+        database_x_cur.execute(f"DROP TABLE IF EXISTS {table}")
+    database_x.commit()
+    database_x_cur.close()
+    database_x.close()
     cedar.close()
     duck.close()
 

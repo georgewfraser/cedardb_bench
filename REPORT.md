@@ -1,14 +1,14 @@
-# TPC-H SF10.0 Benchmark Report (DuckDB vs CedarDB vs ClickHouse vs Snowflake)
+# TPC-H SF10.0 Benchmark Report (DuckDB vs CedarDB vs ClickHouse vs Database X)
 
 ## What Was Done
 1. Generated TPC-H data in host DuckDB at SF=10.0.
 2. Wrote Parquet files to `tpch_artifacts/data_parquet` in the current working directory.
 3. Loaded host DuckDB, containerized CedarDB, and containerized ClickHouse from the same Parquet files.
-4. Loaded Snowflake from the same Parquet files via `PUT` + `COPY INTO` using connection `fivetran`.
+4. Loaded Database X from the same Parquet files via `PUT` + `COPY INTO` using connection `fivetran`.
 5. Ran Q1..Q22 once per engine using the same SQL files in `queries/`.
 
 ## Results
-| Query | DuckDB (ms) | CedarDB (ms) | ClickHouse (ms) | Snowflake (ms) |
+| Query | DuckDB (ms) | CedarDB (ms) | ClickHouse (ms) | Database X (ms) |
 |---:|---:|---:|---:|---:|
 | Q1 | 260 | 176 | 569 | 1701 |
 | Q2 | 38 | 78 | 358 | 1906 |
@@ -38,7 +38,7 @@
 - DuckDB timings: `tpch_artifacts/results/duckdb.tsv`
 - CedarDB timings: `tpch_artifacts/results/cedardb.tsv`
 - ClickHouse timings: `tpch_artifacts/results/clickhouse.tsv`
-- Snowflake timings: `tpch_artifacts/results/snowflake.tsv`
+- Database X timings: `tpch_artifacts/results/database_x.tsv`
 - Query files: `queries`
 - Parquet data: `tpch_artifacts/data_parquet`
 - CedarDB log: `tpch_logs/cedardb.log`
